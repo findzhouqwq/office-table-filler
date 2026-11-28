@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import os
 import re
 import unicodedata
@@ -34,11 +35,30 @@ def flatten_text(value: object) -> str:
     return clean_text(value).replace("\n", " ")
 
 
+# Header punctuation that never distinguishes two real headers.
+_HEADER_NOISE_RE = re.compile(r"[\s:：_\-—/\\()（）\[\]【】]+")
+
+
+def _squash_header(text: str) -> str:
+    return _HEADER_NOISE_RE.sub("", text).lower()
+
+
+@functools.lru_cache(maxsize=4096)
+def _norm_header_cached(text: str) -> str:
+    return _squash_header(flatten_text(text))
+
+
 def norm_header(value: object) -> str:
-    """Normalise a header so ``" 姓名 "`` and ``"姓名"`` compare equal."""
-    text = flatten_text(value)
-    text = re.sub(r"[\s:：_\-—/\\()（）\[\]【】]+", "", text)
-    return text.lower()
+    """Normalise a header so ``" 姓名 "`` and ``"姓名"`` compare equal.
+
+    The same handful of header strings is normalised over and over (once per
+    column per row while a fill runs), and the pass is a unicode NFKC
+    normalisation plus a regex; caching the string results makes the repeated
+    work a dict lookup.
+    """
+    if isinstance(value, str):
+        return _norm_header_cached(value)
+    return _squash_header(flatten_text(value))
 
 
 # ---------------------------------------------------------------------------

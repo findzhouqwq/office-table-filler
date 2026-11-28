@@ -7,7 +7,9 @@ from app.core import pdf_io, data_io
 
 
 def _make_pdf(path: str) -> None:
-    import fitz
+    # Reuse the handle pdf_io already resolved ("pymupdf" on 1.24+), so the test
+    # does not trip the deprecated ``fitz`` alias.
+    fitz = pdf_io.fitz
     document = fitz.open()
     page = document.new_page()
     page.insert_text((72, 72), "Name: Zhang San")

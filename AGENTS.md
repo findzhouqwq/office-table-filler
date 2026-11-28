@@ -51,9 +51,11 @@ installer/              安装与发布脚本
 - `app/core` 可以单独在无 GUI 环境调用；**不要**在 core 里 import UI。
 - UI 只通过 core 的公开函数/类交互；耗时任务走 `app/ui/common.py` 的 `Worker`。
 - core 的用户可见错误统一用 `app/core/errors.py` 的 `AppError` 子类；UI 用 `show_error()` 展示。
-- 引擎的公开能力包括 `read_block()`、`write_block()`、`write_rows()`、`worksheet()`；
+- 引擎的公开能力包括 `read_block()`、`write_block()`、`write_cells()`、`write_rows()`、`worksheet()`；
+  只读检查用 `open_for_reading()`（流式只读，禁止写入）；
   不要跨模块调用 `engine._ws()` 等私有成员，也不要导入其他模块的 `_private` 函数。
 - 预览逻辑（`preview.py`）只使用 filler 的公开规划函数；新增共享逻辑时先公开命名，再复用。
+  按计划批量生成行用 `row_writer_from_plan()`，只为单行用 `row_values_from_plan()`。
 
 ## 4. 关键约定与已知坑
 
@@ -75,7 +77,7 @@ installer/              安装与发布脚本
 ## 5. 测试
 
 - 使用标准库 `unittest`，入口 `python -m unittest discover -s tests`。
-- 当前基线：**122 个通过、5 个跳过**（OCR / Windows 相关用例在缺依赖时跳过）。
+- 当前基线：**134 个用例**（OCR / Windows 相关用例在缺依赖时跳过，跳过数随环境变化）。
 - 新增 core 行为时补单元测试；GUI 交互用 `QT_QPA_PLATFORM=offscreen` 验证。
 - 不要为了通过测试而删除跳过逻辑或放宽断言。
 

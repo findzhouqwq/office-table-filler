@@ -225,6 +225,74 @@ class FillerTests(unittest.TestCase):
         backups = [n for n in os.listdir(self.tmp) if n.startswith("text_backup.bak-")]
         self.assertTrue(backups)
 
+    def test_row_writer_from_plan_matches_single_row_helper(self):
+        """The reusable writer must produce exactly what the one-shot call does."""
+        from app.core.filler import row_values_from_plan, row_writer_from_plan
+
+        header_map = {"姓名": "A", "工号": "B", "部门": "C"}
+        plan = [FieldMapping(target="姓名", source="姓名"),
+                FieldMapping(target="工号", source="工号"),
+                FieldMapping(target="部门", source="部门")]
+        build = row_writer_from_plan(plan, header_map, 3)
+        for record in (
+            {"姓名": "张三", "工号": "E001", "部门": "市场部"},
+            # Field names that only match after normalisation exercise the
+            # lazy lookup fallback.
+            {" 姓名 ": "李四", "工号：": "E002", "部门": "财务部"},
+            {"姓名": None, "工号": "E003"},
+        ):
+            self.assertEqual(build(record),
+                             row_values_from_plan(plan, record, header_map, 3))
+
+    def test_row_writer_without_plan_lays_fields_out_in_order(self):
+        from app.core.filler import row_writer_from_plan
+
+        build = row_writer_from_plan([], {}, 1)
+        self.assertEqual(build({"a": "1", "b": "2"}), ["1", "2"])
+
+    def test_merge_sources_unions_headers(self):
+        from app.core.filler import merge_sources
+
+        first = self._out("merge_a.csv")
+        second = self._out("merge_b.csv")
+        with open(first, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名,工号\n张三,E001\n")
+        with open(second, "w", encoding="utf-8-sig") as fh:
+            fh.write("工号,部门\nE002,财务部\n")
+
+        table = merge_sources([first, second], "", 1)
+        self.assertEqual(table.headers, ["姓名", "工号", "部门"])
+        self.assertEqual(table.rows, [["张三", "E001", ""],
+                                      ["", "E002", "财务部"]])
+
+    def test_cross_fill_writes_cells_in_record_order(self):
+        """Batched cell writes must still land one row per record, in order."""
+        out_dir = os.path.join(self.tmp, "cross_order")
+        os.makedirs(out_dir, exist_ok=True)
+        source = self._out("order_src.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名,工号\n张三,E001\n李四,E002\n王五,E003\n")
+        target = self._out("order_target.xlsx")
+        from openpyxl import Workbook
+        wb = Workbook(); wb.active.title = "员工表"; wb.active.append(["姓名", "工号"])
+        wb.save(target)
+
+        report = fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[target], output_dir=out_dir,
+            mappings=[MappingEntry(source="姓名", target=TargetRef(kind="xlsx_cell", cell="D1")),
+                      MappingEntry(source="工号", target=TargetRef(kind="xlsx_cell", cell="E1"))],
+        ))
+        self.assertEqual(report.written, 6)
+        from app.core.spreadsheet import OpenpyxlEngine
+        eng = OpenpyxlEngine(); eng.open(os.path.join(out_dir, "order_target.xlsx"))
+        try:
+            self.assertEqual([eng.cell_value("员工表", f"D{r}") for r in (1, 2, 3)],
+                             ["张三", "李四", "王五"])
+            self.assertEqual([eng.cell_value("员工表", f"E{r}") for r in (1, 2, 3)],
+                             ["E001", "E002", "E003"])
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

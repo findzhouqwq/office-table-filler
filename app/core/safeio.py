@@ -13,7 +13,9 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
+import time
 from typing import Callable
 
 from .errors import FillError
@@ -22,6 +24,12 @@ from .errors import FillError
 _BACKUP_DIR_CACHE: dict[str, str] = {}
 # directory -> bool, so a protected folder is probed at most once per run.
 _PROBE_CACHE: dict[str, bool] = {}
+
+# ``os.replace`` fails with "拒绝访问" while a freshly written file is still
+# being scanned by antivirus / the indexer, or while Excel briefly holds it.
+# Retrying absorbs those short-lived locks instead of failing the save.
+_REPLACE_ATTEMPTS = 6
+_REPLACE_BACKOFF = 0.02
 
 
 def probe_cache(directory: str) -> bool:
@@ -145,6 +153,49 @@ def _write_probe(directory: str, name: str = ".tablefiller-probe") -> bool:
             pass
 
 
+def _clear_readonly(path: str) -> bool:
+    """Drop the read-only attribute of *path*; return True when it had it.
+
+    Saving over a read-only workbook is a normal request ("覆盖保存就是我要的"),
+    but ``os.replace`` refuses it with ``ERROR_ACCESS_DENIED`` forever.  Clearing
+    the flag once turns a permanent failure into a successful save.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    if mode & stat.S_IWRITE:
+        return False
+    try:
+        os.chmod(path, mode | stat.S_IWRITE)
+        return True
+    except OSError:
+        return False
+
+
+def replace_with_retry(tmp: str, target: str) -> None:
+    """Move *tmp* onto *target*, retrying short-lived Windows locks.
+
+    A single ``os.replace`` is enough on a quiet machine, but Office documents
+    are routinely locked for a few milliseconds by antivirus, the search
+    indexer or a half-closed preview handler.  Retrying with a small backoff
+    keeps the atomic guarantee while removing the spurious
+    「保存文件失败：拒绝访问」 dialogs that a single attempt produces.
+    """
+    last_error: OSError | None = None
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            if attempt == 0 and os.path.isfile(target):
+                _clear_readonly(target)
+            time.sleep(_REPLACE_BACKOFF * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+
+
 def atomic_write(target: str, writer: Callable[[str], None]) -> str:
     """Write through *writer* into a temp file, then atomically replace *target*.
 
@@ -165,7 +216,7 @@ def atomic_write(target: str, writer: Callable[[str], None]) -> str:
         os.close(fd)
         try:
             writer(tmp)
-            os.replace(tmp, target)
+            replace_with_retry(tmp, target)
         except BaseException:
             try:
                 os.remove(tmp)
@@ -221,6 +272,11 @@ def save_with_backup(target: str, writer: Callable[[str], None],
                 logging.getLogger(__name__).warning(message)
     try:
         atomic_write(target, writer)
+    except PermissionError as exc:
+        raise FillError(
+            f"保存文件失败：目标文件可能正被 Excel / WPS 打开，或是只读文件。"
+            f"请先关闭该文件（或取消只读属性）后重试。目标：{target}"
+        ) from exc
     except OSError as exc:
         raise FillError(f"保存文件失败：{exc}") from exc
     return target, backup_path

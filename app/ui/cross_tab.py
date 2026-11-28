@@ -251,9 +251,8 @@ class CrossTab(QWidget):
                             info += f"（{len(slide.tables[0])}行×{len(slide.tables[0][0])}列）"
                         lines.append(info)
                 else:
-                    from ..core.spreadsheet import OpenpyxlEngine
-                    eng = OpenpyxlEngine()
-                    eng.open(path)
+                    from ..core.spreadsheet import open_for_reading
+                    eng = open_for_reading(path)
                     names = eng.sheets()
                     lines.append(f"{path}\n  工作表：{', '.join(names)}")
                     eng.close()
@@ -305,11 +304,18 @@ class CrossTab(QWidget):
         request = self._build_request()
         if request is None:
             return
+        # Building the preview loads every source on the UI thread; without the
+        # wait cursor a large source looks like a freeze.
+        self.setCursor(Qt.WaitCursor)
+        self._set_busy(True)
         try:
             result = build_cross_preview(request)
         except Exception as exc:  # noqa: BLE001 - preview must not crash the UI
             show_error(self, "预览失败", str(exc))
             return
+        finally:
+            self.unsetCursor()
+            self._set_busy(False)
         self.status_label.setText(
             f"预览完成：{result.total_rows} 行源数据，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")

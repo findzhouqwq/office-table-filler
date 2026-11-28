@@ -188,11 +188,10 @@ class MainWindow(QMainWindow):
         path = info["path"]
         header_row = info["header_row"]
         try:
-            from ..core.spreadsheet import OpenpyxlEngine
+            from ..core.spreadsheet import open_for_reading
             from ..core.utils import clean_text
 
-            engine = OpenpyxlEngine()
-            engine.open(path)
+            engine = open_for_reading(path)
             try:
                 sheets = engine.sheets()
                 if not sheets:

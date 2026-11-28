@@ -195,10 +195,10 @@ class TextTab(QWidget):
         self._load_target(files[0])
 
     def _load_target(self, path: str) -> None:
-        from ..core.spreadsheet import OpenpyxlEngine
-        eng = OpenpyxlEngine()
+        from ..core.spreadsheet import open_for_reading
+        eng = None
         try:
-            eng.open(path)
+            eng = open_for_reading(path)
             names = eng.sheets()
             self.sheet_combo.clear()
             self.sheet_combo.addItems(names)
@@ -212,7 +212,8 @@ class TextTab(QWidget):
         except Exception as exc:
             show_error(self, "无法读取表格", str(exc))
         finally:
-            eng.close()
+            if eng is not None:
+                eng.close()
 
     def _pick_output(self) -> None:
         path = save_file(self, "另存为")
@@ -322,11 +323,18 @@ class TextTab(QWidget):
         if not request.records and not request.text.strip():
             show_error(self, "缺少数据", "请添加来源文件或粘贴文本。")
             return
+        # Building the preview reads the target and every record on the UI
+        # thread; without the wait cursor a large source looks like a freeze.
+        self.setCursor(Qt.WaitCursor)
+        self._set_busy(True)
         try:
             result = build_text_preview(request)
         except Exception as exc:  # noqa: BLE001 - preview must not crash the UI
             show_error(self, "预览失败", str(exc))
             return
+        finally:
+            self.unsetCursor()
+            self._set_busy(False)
         self.status_label.setText(
             f"预览完成：{result.total_rows} 行，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")

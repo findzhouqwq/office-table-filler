@@ -135,44 +135,88 @@ def _letter_to_index(letter: str) -> int:
     return index
 
 
-def _field_value(fields: dict, source: str):
-    """Look a source field up exactly first, then ignoring case/spacing."""
-    if source in fields:
-        return fields[source]
-    wanted = norm_header(source)
+_MISSING = object()
+
+
+def _normalised_fields(fields: dict) -> dict[str, object]:
+    """First-wins ``normalised header -> value`` view of *fields*.
+
+    Built at most once per record and only when an exact-name lookup missed:
+    normalising is a unicode NFKC pass plus a regex, so paying it for a row
+    whose field names all match exactly would be wasted work.
+    """
+    table: dict[str, object] = {}
     for key, value in fields.items():
-        if norm_header(key) == wanted:
-            return value
-    return ""
+        table.setdefault(norm_header(key), value)
+    return table
 
 
-def row_values_from_plan(plan: list[FieldMapping], fields: dict,
-                          header_map: dict[str, str], width: int) -> list[object]:
-    """Build a row where ``plan[i]`` writes the matching source field."""
-    slots: list[tuple[int, FieldMapping]] = []
-    if plan:
-        for mapping in plan:
-            try:
-                col_letter = resolve_column(mapping.target, header_map)
-            except MappingError as exc:
-                raise FillError(f"无法解析目标列 “{mapping.target}”：{exc}") from exc
-            index = _letter_to_index(col_letter)
-            if not 1 <= index <= _MAX_COL:
-                raise FillError(f"目标列超出 Excel 范围：{mapping.target}")
-            slots.append((index, mapping))
-    elif fields:
+def _plan_slots(plan: list[FieldMapping],
+                header_map: dict[str, str]) -> list[tuple[int, FieldMapping, str]]:
+    """Resolve every ``plan`` entry to ``(column index, mapping, normalised key)``.
+
+    Column resolution is a regex plus a header lookup, so it is done once per
+    plan instead of once per row.
+    """
+    slots: list[tuple[int, FieldMapping, str]] = []
+    for mapping in plan:
+        try:
+            col_letter = resolve_column(mapping.target, header_map)
+        except MappingError as exc:
+            raise FillError(f"无法解析目标列 “{mapping.target}”：{exc}") from exc
+        index = _letter_to_index(col_letter)
+        if not 1 <= index <= _MAX_COL:
+            raise FillError(f"目标列超出 Excel 范围：{mapping.target}")
+        slots.append((index, mapping, norm_header(mapping.source)))
+    return slots
+
+
+def _build_row(slots: list[tuple[int, FieldMapping, str]], fields: dict,
+               width: int, width_from_fields: bool) -> list[object]:
+    if width_from_fields and fields:
         # No plan given: lay the fields out in order, one per column.
-        slots = [(i + 1, FieldMapping(target="", source=key)) for i, key in enumerate(fields)]
-    width = min(max(width, max((s for s, _ in slots), default=0), 1), _MAX_COL)
+        slots = [(i + 1, FieldMapping(target="", source=key), norm_header(key))
+                 for i, key in enumerate(fields)]
+    width = min(max(width, max((s for s, _, _ in slots), default=0), 1), _MAX_COL)
     row: list[object] = ["" for _ in range(width)]
-    for index, mapping in slots:
-        value = _field_value(fields, mapping.source)
+    if not slots:
+        return row
+    normalised: dict[str, object] | None = None
+    for index, mapping, key in slots:
+        value = fields.get(mapping.source, _MISSING)
+        if value is _MISSING:
+            if normalised is None:
+                normalised = _normalised_fields(fields)
+            value = normalised.get(key, "")
         value = "" if value is None else str(value)
         if value == "" and mapping.default:
             value = mapping.default
         if index <= width:
             row[index - 1] = apply_transform(value, mapping.transform)
     return row
+
+
+def row_values_from_plan(plan: list[FieldMapping], fields: dict,
+                         header_map: dict[str, str], width: int) -> list[object]:
+    """Build a row where ``plan[i]`` writes the matching source field."""
+    slots = _plan_slots(plan, header_map) if plan else []
+    return _build_row(slots, fields, width, width_from_fields=not plan)
+
+
+def row_writer_from_plan(plan: list[FieldMapping], header_map: dict[str, str],
+                         width: int):
+    """Return a reusable ``fields -> row`` callable for *plan*.
+
+    Filling N records with :func:`row_values_from_plan` re-resolved every
+    column N times; this resolves the plan once and returns a closure, which is
+    what the batch fillers and the preview builders use.
+    """
+    slots = _plan_slots(plan, header_map) if plan else []
+
+    def build(fields: dict) -> list[object]:
+        return _build_row(slots, fields, width, width_from_fields=not plan)
+
+    return build
 
 
 def default_plan(records: list[dict], header_map: dict[str, str]) -> list[FieldMapping]:
@@ -216,6 +260,8 @@ def fill_from_images(request: ImageFillRequest,
                 anchor_row = max_row + 1 if max_row > 1 else 1
             header_map = engine.header_map(sheet, request.header_row)
             width = max(len(header_map), anchor_col, 1)
+            # Resolved once: the field plan does not change per image.
+            build_row = row_writer_from_plan(request.column_plan, header_map, width)
 
             cursor_row = anchor_row
             for image_path in image_paths:
@@ -224,7 +270,7 @@ def fill_from_images(request: ImageFillRequest,
                     fields = extract_fields(result.text, request.extraction_rules)
                     if not fields and not request.extraction_rules:
                         fields = parse_labeled_lines(result.text)
-                    row = row_values_from_plan(request.column_plan, fields, header_map, width)
+                    row = build_row(fields)
                     engine.write_row(sheet, cursor_row, row)
                     report.add(FillRecord(
                         target=f"{sheet}!{_col_letter(1)}{cursor_row}",
@@ -321,9 +367,11 @@ def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = Non
             start_row = 1
         plan = request.column_plan or default_plan(records, header_map)
         width = max(width, len(plan))
+        # Resolve the plan once, then reuse it for every record.
+        build_row = row_writer_from_plan(plan, header_map, width)
         pending: list[list[object]] = []
         for offset, record in enumerate(records):
-            row = row_values_from_plan(plan, record, header_map, width)
+            row = build_row(record)
             pending.append(row)
             report.add(FillRecord(
                 target=f"{sheet}!{_col_letter(1)}{start_row + offset}",
@@ -351,23 +399,31 @@ def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = Non
 def merge_sources(paths: list[str], sheet: str, header_row: int) -> TableData:
     """Load several source files and union their headers into one table."""
     combined = TableData(source=";".join(paths))
+    # Header -> column index.  Looking a header up used to scan the header list
+    # twice per cell, so merging several large sources was quadratic.
+    index: dict[str, int] = {}
     for path in paths:
         table = load_table(path, sheet=sheet, header_row=header_row)
         if not combined.headers:
+            # First table with headers: take it as-is instead of rebuilding
+            # every row, which is what a single-source merge always hits.
             combined.headers = list(table.headers)
             combined.rows = list(table.rows)
+            for position, head in enumerate(combined.headers):
+                index.setdefault(head, position)
             continue
         # union headers by name
-        for i, head in enumerate(table.headers):
-            if head not in combined.headers:
+        for head in table.headers:
+            if head not in index:
+                index[head] = len(combined.headers)
                 combined.headers.append(head)
                 for row in combined.rows:
                     row.append("")
+        width = len(combined.headers)
         for row in table.rows:
-            new_row = ["" for _ in combined.headers]
+            new_row: list[object] = [""] * width
             for i, head in enumerate(table.headers):
-                if head in combined.headers:
-                    new_row[combined.headers.index(head)] = row[i] if i < len(row) else ""
+                new_row[index[head]] = row[i] if i < len(row) else ""
             combined.rows.append(new_row)
     return combined
 
@@ -382,16 +438,25 @@ def _set_docx_cell(cell, text: str) -> None:
 
 
 def _replace_in_runs(container, mapping: dict[str, str]) -> int:
+    """Replace ``{key}`` / ``{{key}}`` placeholders across a container's runs."""
+    if not mapping:
+        return 0
+    # Build the token table once per container; it used to be rebuilt for every
+    # paragraph, which made a 100-paragraph template needlessly expensive.
+    tokens: list[tuple[str, tuple[str, ...]]] = [
+        (key, ("{{" + key + "}}", "{" + key + "}")) for key in mapping
+    ]
+    flat = [token for _, pair in tokens for token in pair]
     count = 0
     for paragraph in container.paragraphs:
-        tokens = [t for k in mapping for t in ("{{" + k + "}}", "{" + k + "}")]
-        if not any(t in paragraph.text for t in tokens):
-            continue
         full = paragraph.text
+        # Cheap prefilter: a paragraph without a brace cannot hold a placeholder.
+        if "{" not in full or not any(token in full for token in flat):
+            continue
         new = full
-        for key, value in mapping.items():
-            for token in ("{{" + key + "}}", "{" + key + "}"):
-                new = new.replace(token, str(value))
+        for key, pair in tokens:
+            for token in pair:
+                new = new.replace(token, str(mapping[key]))
         if new == full:
             continue
         runs = paragraph.runs
@@ -532,6 +597,17 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
     eng.open(path)
     try:
         sheet = sheet_name or eng.active()
+        # Buffer cell writes per worksheet and hand the engine one batched call
+        # instead of a ``write_value`` per cell: that path re-resolved the
+        # worksheet and re-parsed the coordinate for every single cell, which
+        # dominated a column-wise fill of a large source table.
+        pending: dict[str, list[tuple[int, int, object]]] = {}
+
+        def flush() -> None:
+            for target_sheet, cells in pending.items():
+                eng.write_cells(target_sheet, cells)
+            pending.clear()
+
         for index, record in enumerate(records):
             for entry in entries:
                 ref = entry.target
@@ -542,7 +618,9 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
                     advance = ref.row if ref.row > 0 else 1
                     if index > 0:
                         coord = _advance_coord(coord, advance * index)
-                    eng.write_value(target_sheet, coord, value)
+                    row_index, col_index = split_anchor(coord)
+                    pending.setdefault(target_sheet, []).append(
+                        (row_index, col_index, value))
                     report.add(FillRecord(target=f"{target_sheet}!{coord}", value=value,
                                           source=entry.source, file=output))
                 elif ref.kind == "xlsx_rows":
@@ -554,11 +632,14 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
                         report.warn("没有可写入的行数据（_rows 为空）。")
                         continue
                     start_row, _ = split_anchor(ref.cell or "A1")
+                    # Keep the on-sheet order: buffered cell writes land first.
+                    flush()
                     written = eng.write_rows(target_sheet, start_row, rows)
                     report.add(FillRecord(target=ref.describe(), value=f"写入{written}行",
                                           source=entry.source, file=output))
                 else:
                     raise FillError(f"不支持的目标类型：{ref.kind}")
+        flush()
         eng.save(output, backup=backup, warnings=report.warnings)
     finally:
         eng.close()

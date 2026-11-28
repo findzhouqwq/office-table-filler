@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from app.core.spreadsheet import OpenpyxlEngine
+from app.core.spreadsheet import OpenpyxlEngine, open_for_reading
 
 
 class SpreadsheetTests(unittest.TestCase):
@@ -143,6 +143,96 @@ class SpreadsheetTests(unittest.TestCase):
         with self.assertRaises(FillError):
             eng.write_value("Sheet", "ZZZ1", "x")
         eng.close()
+
+    def test_write_cells_batches_by_position(self):
+        from openpyxl import Workbook, load_workbook
+        wb = Workbook()
+        wb.active.append(["值"])
+        wb.save(self.path)
+        eng = OpenpyxlEngine()
+        eng.open(self.path)
+        try:
+            written = eng.write_cells("Sheet", [(2, 1, "a"), (3, 1, "b"), (2, 3, "c")])
+            self.assertEqual(written, 3)
+        finally:
+            eng.save(self.path)
+            eng.close()
+        ws = load_workbook(self.path)["Sheet"]
+        self.assertEqual([ws["A2"].value, ws["A3"].value, ws["C2"].value], ["a", "b", "c"])
+
+    def test_open_for_reading_reads_without_cell_objects(self):
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(["姓名", "工号"])
+        ws.append(["张三", "E001"])
+        wb.save(self.path)
+
+        eng = open_for_reading(self.path)
+        try:
+            self.assertEqual(eng.dims("数据"), (2, 2))
+            self.assertEqual(eng.read_block("数据", 1, 1, 2, 2),
+                             [["姓名", "工号"], ["张三", "E001"]])
+            self.assertEqual(eng.header_map("数据", 1), {"姓名": "A", "工号": "B"})
+        finally:
+            eng.close()
+
+    def test_used_range_returns_row_before_column(self):
+        """A non-square sheet catches a swapped (min_row, min_col) tuple."""
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        for row in range(3):
+            ws.append([f"r{row}c0", f"r{row}c1"])
+        wb.save(self.path)
+
+        eng = open_for_reading(self.path)
+        try:
+            self.assertEqual(eng.used_range("数据"), (1, 1, 3, 2))
+        finally:
+            eng.close()
+
+    def test_load_spreadsheet_releases_the_workbook(self):
+        """Loading a source table must not leave the file open or half-read."""
+        from openpyxl import Workbook
+
+        from app.core.data_io import load_spreadsheet
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(["姓名", "工号"])
+        ws.append(["张三", "E001"])
+        wb.save(self.path)
+
+        table = load_spreadsheet(self.path, header_row=1)
+        self.assertEqual(table.headers, ["姓名", "工号"])
+        # Windows refuses to delete a file that still has an open handle, so
+        # this asserts the read-only engine was closed exactly once.
+        os.remove(self.path)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_read_only_engine_refuses_writes(self):
+        from openpyxl import Workbook
+        from app.core.errors import FillError
+        wb = Workbook()
+        wb.active.append(["值"])
+        wb.save(self.path)
+
+        eng = open_for_reading(self.path)
+        try:
+            with self.assertRaises(FillError):
+                eng.write_value("Sheet", "A2", "x")
+            with self.assertRaises(FillError):
+                eng.write_cells("Sheet", [(2, 1, "x")])
+            with self.assertRaises(FillError):
+                eng.write_rows("Sheet", 2, [["x"]])
+            with self.assertRaises(FillError):
+                eng.save(self.path)
+        finally:
+            eng.close()
 
 
 if __name__ == "__main__":

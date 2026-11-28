@@ -273,16 +273,17 @@ class ImageTab(QWidget):
             self.output_edit.setText(path)
 
     def _load_sheets(self, path: str) -> None:
-        from ..core.spreadsheet import OpenpyxlEngine
-        eng = OpenpyxlEngine()
+        from ..core.spreadsheet import open_for_reading
+        engine = None
         try:
-            eng.open(path)
-            names = eng.sheets()
+            engine = open_for_reading(path)
+            names = engine.sheets()
         except Exception as exc:
             show_error(self, "无法读取表格", str(exc))
             return
         finally:
-            eng.close()
+            if engine is not None:
+                engine.close()
         self.sheet_combo.clear()
         self.sheet_combo.addItems(names)
 

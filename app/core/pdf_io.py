@@ -16,7 +16,12 @@ from dataclasses import dataclass
 from .errors import DataError
 
 try:  # pragma: no cover - import guard
-    import fitz  # PyMuPDF
+    # PyMuPDF 1.24+ ships both names; ``pymupdf`` is the one that survives the
+    # deprecation of ``fitz`` (PyMuPDF 2.x drops it entirely).
+    try:
+        import pymupdf as fitz  # type: ignore[no-redef]
+    except ImportError:  # older PyMuPDF only offers ``fitz``
+        import fitz  # type: ignore[no-redef]
 
     _HAS_FITZ = True
 except Exception:  # pragma: no cover

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from . import pdf_io
 from .errors import AppError
 from .filler import (default_plan, entries_for_target, merge_sources,
-                     preview_image, row_values_from_plan, text_to_records)
+                     preview_image, row_writer_from_plan, text_to_records)
 from .mapping import extract_fields, parse_labeled_lines
 from .ocr import OcrEngine, get_ocr_engine
 from .utils import clean_text, norm_header
@@ -55,10 +55,9 @@ def _target_info(path: str, sheet: str, header_row: int) -> tuple[list[str], dic
     """Return display headers and a normalised header -> column-letter map."""
     from openpyxl.utils import get_column_letter
 
-    from .spreadsheet import OpenpyxlEngine
+    from .spreadsheet import open_for_reading
 
-    engine = OpenpyxlEngine()
-    engine.open(path)
+    engine = open_for_reading(path)
     try:
         names = engine.sheets()
         target = sheet or names[0]
@@ -139,6 +138,8 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
             return result
         cursor = 1
         width = max(len(display), 1)
+        # Resolve the plan once; the OCR path used to redo it for every image.
+        build_row = row_writer_from_plan(request.column_plan, header_map, width)
         for path in paths:
             name = os.path.basename(path)
             if request.mode == "fields":
@@ -146,7 +147,7 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
                 fields = extract_fields(ocr_result.text, request.extraction_rules)
                 if not fields and not request.extraction_rules:
                     fields = parse_labeled_lines(ocr_result.text)
-                row = row_values_from_plan(request.column_plan, fields, header_map, width)
+                row = build_row(fields)
                 result.rows.append([clean_text(v) for v in row])
                 result.details.append(f"第{cursor}行 ← {name}")
             else:
@@ -211,9 +212,11 @@ def build_text_preview(request) -> PreviewResult:
 
     width = max(len(display), len(plan), 1)
     total = 0
+    # Resolve the plan once instead of once per row.
+    build_row = row_writer_from_plan(plan, header_map, width)
     for record in records:
         try:
-            row = row_values_from_plan(plan, record, header_map, width)
+            row = build_row(record)
         except AppError as exc:
             result.issues.error(str(exc))
             break

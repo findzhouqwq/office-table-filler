@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from . import pdf_io
 from .errors import DataError
 from .mapping import parse_labeled_lines
-from .spreadsheet import OpenpyxlEngine, get_spreadsheet_engine
+from .spreadsheet import get_spreadsheet_engine, open_for_reading
 from .utils import clean_text, detect_delimiter, read_text_file, split_lines
 
 
@@ -111,10 +111,14 @@ def load_json_table(path: str) -> TableData:
 def load_spreadsheet(path: str, sheet: str = "", header_row: int = 1,
                      engine: str = "direct") -> TableData:
     # Reading never needs a live Office instance; the direct engine avoids
-    # launching Excel/WPS just to inspect a workbook.
-    eng = get_spreadsheet_engine(engine)
-    try:
+    # launching Excel/WPS just to inspect a workbook.  It also opens read-only,
+    # which streams the sheet instead of building a Cell object per coordinate.
+    if engine == "direct":
+        eng = open_for_reading(path)
+    else:
+        eng = get_spreadsheet_engine(engine)
         eng.open(path)
+    try:
         names = eng.sheets()
         target = sheet or names[0]
         if target not in names:

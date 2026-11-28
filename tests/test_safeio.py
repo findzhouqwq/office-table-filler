@@ -4,8 +4,8 @@ import shutil
 import tempfile
 import unittest
 
-from app.core.safeio import (atomic_write, backup_file, save_with_backup,
-                             write_json)
+from app.core.safeio import (atomic_write, backup_file, replace_with_retry,
+                             save_with_backup, write_json)
 
 
 class SafeIoTests(unittest.TestCase):
@@ -72,6 +72,84 @@ class SafeIoTests(unittest.TestCase):
         write_json(path, {"姓名": "张三", "n": 1})
         with open(path, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"姓名": "张三", "n": 1})
+
+
+class ReplaceRetryTests(unittest.TestCase):
+    """A transient Windows lock must not fail the save."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_retry_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, path, text):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_atomic_write_survives_a_transient_lock(self):
+        import app.core.safeio as safeio
+
+        target = os.path.join(self.tmp, "book.xlsx")
+        self._write(target, "v1")
+
+        real_replace = safeio.os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            # Antivirus / the indexer holding the file for a few milliseconds.
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(13, "Permission denied", dst)
+            return real_replace(src, dst)
+
+        safeio.os.replace = flaky_replace
+        try:
+            atomic_write(target, lambda tmp: self._write(tmp, "v2"))
+        finally:
+            safeio.os.replace = real_replace
+
+        self.assertGreaterEqual(calls["n"], 3)
+        with open(target, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "v2")
+        leftovers = [n for n in os.listdir(self.tmp) if n.startswith(".tablefiller-")]
+        self.assertEqual(leftovers, [])
+
+    def test_replace_with_retry_clears_readonly_target(self):
+        target = os.path.join(self.tmp, "readonly.xlsx")
+        self._write(target, "old")
+        os.chmod(target, os.stat(target).st_mode & ~0o222)
+        source = os.path.join(self.tmp, "new.xlsx")
+        self._write(source, "new")
+
+        replace_with_retry(source, target)
+
+        with open(target, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "new")
+
+    def test_replace_with_retry_gives_up_and_keeps_original(self):
+        target = os.path.join(self.tmp, "locked.xlsx")
+        self._write(target, "original")
+        source = os.path.join(self.tmp, "payload.xlsx")
+        self._write(source, "payload")
+
+        import app.core.safeio as safeio
+
+        real_replace = safeio.os.replace
+
+        def always_locked(src, dst):
+            raise PermissionError(13, "Permission denied", dst)
+
+        safeio.os.replace = always_locked
+        try:
+            with self.assertRaises(PermissionError):
+                replace_with_retry(source, target)
+        finally:
+            safeio.os.replace = real_replace
+
+        with open(target, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "original")
+        self.assertTrue(os.path.isfile(source))
 
 
 class BackupFallbackTests(unittest.TestCase):

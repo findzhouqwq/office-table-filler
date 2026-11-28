@@ -24,6 +24,7 @@ from .utils import clean_text, norm_header
 try:  # pragma: no cover - import guard
     from openpyxl import load_workbook
     from openpyxl.utils import get_column_letter, column_index_from_string
+    from openpyxl.utils.cell import range_boundaries
     from openpyxl.worksheet.worksheet import Worksheet
 
     _HAS_OPENPYXL = True
@@ -146,6 +147,23 @@ class SpreadsheetEngine:
     def append_rows(self, sheet: str, rows: Iterable[Sequence[object]]) -> int:
         raise NotImplementedError
 
+    def write_cells(self, sheet: str, cells: Iterable[tuple[int, int, object]]) -> int:
+        """Write ``(row, column, value)`` triples, resolving the sheet once.
+
+        Column-wise fills (the cross-file feature writes one column per
+        mapping) used to call :meth:`write_value` for every cell, which
+        re-resolved the worksheet and re-parsed an ``A1`` string each time.
+        Engines override this with a bulk write; the default keeps the public
+        contract for engines that can only address cells by name.
+        """
+        written = 0
+        from openpyxl.utils import get_column_letter  # noqa: WPS433 - lazy on purpose
+
+        for row, column, value in cells:
+            self.write_value(sheet, f"{get_column_letter(int(column))}{int(row)}", value)
+            written += 1
+        return written
+
     # -- helpers -----------------------------------------------------------
     def sheet_name(self, sheet: str) -> str:
         if not sheet:
@@ -174,6 +192,24 @@ class SpreadsheetEngine:
 _COORD_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d{1,7})$")
 _MAX_COLUMN = 16384
 _MAX_ROW = 1048576
+
+
+def _dimension_bounds(ws) -> tuple[int, int, int, int] | None:
+    """Return openpyxl's ``(min_col, min_row, max_col, max_row)`` when known.
+
+    ``read_only`` worksheets only know their extent when the file carries a
+    ``<dimension>`` element, so fall back to openpyxl's own calculation.
+    """
+    try:
+        dimension = ws.calculate_dimension()
+    except Exception:  # noqa: BLE001 - a malformed sheet must not break reading
+        return None
+    if not dimension or ":" not in dimension:
+        return None
+    try:
+        return range_boundaries(dimension)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _validate_coord(coord: str) -> None:
@@ -215,16 +251,31 @@ class OpenpyxlEngine(SpreadsheetEngine):
         self.path = ""
         self._wb = None
         self._active = ""
+        self._read_only = False
 
     # -- lifecycle ---------------------------------------------------------
-    def open(self, path: str, keep_vba: bool = False) -> None:
+    def open(self, path: str, keep_vba: bool = False, read_only: bool = False,
+             data_only: bool = False) -> None:
+        """Load *path*.
+
+        ``read_only=True`` streams the worksheet instead of materialising a
+        ``Cell`` object per coordinate.  Source tables only have to be read, so
+        :func:`app.core.data_io.load_spreadsheet` uses it to cut the load time
+        of a large sheet substantially.  A read-only workbook must not be
+        written back; the write helpers raise :class:`FillError` instead.
+        """
         if not os.path.exists(path):
             raise EngineError(f"文件不存在：{path}")
         self.path = os.path.abspath(path)
+        self._read_only = bool(read_only)
+        # ``keep_vba`` is only meaningful when the workbook is saved again, and
+        # openpyxl does not accept it for a read-only (streaming) workbook.
+        keep = (keep_vba or self.path.lower().endswith(".xlsm")) and not self._read_only
         self._wb = load_workbook(
             self.path,
-            data_only=False,
-            keep_vba=keep_vba or self.path.lower().endswith(".xlsm"),
+            data_only=bool(data_only),
+            read_only=self._read_only,
+            keep_vba=keep,
         )
         self._active = self._wb.active.title if self._wb.active else ""
 
@@ -233,10 +284,15 @@ class OpenpyxlEngine(SpreadsheetEngine):
             self._wb.close()
             self._wb = None
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise FillError("以只读方式打开的工作簿不能写入。")
+
     def save(self, path: str | None = None, backup: bool = True,
              warnings: list[str] | None = None) -> str:
         if self._wb is None:
             raise FillError("工作簿尚未打开。")
+        self._require_writable()
         target = os.path.abspath(path or self.path)
         ensure_parent(target)
         save_with_backup(target, lambda tmp: self._wb.save(tmp),
@@ -264,10 +320,22 @@ class OpenpyxlEngine(SpreadsheetEngine):
 
     def dims(self, sheet: str = "") -> tuple[int, int]:
         ws = self._ws(sheet)
-        return ws.max_row, ws.max_column
+        rows, cols = ws.max_row, ws.max_column
+        if not rows or not cols:
+            # A read-only sheet whose <dimension> is missing reports None; ask
+            # openpyxl to compute it instead of returning a bogus 0.
+            bounds = _dimension_bounds(ws)
+            rows, cols = (bounds[3], bounds[2]) if bounds else (1, 1)
+        return int(rows), int(cols)
 
     def used_range(self, sheet: str = "") -> tuple[int, int, int, int]:
         ws = self._ws(sheet)
+        if not ws.max_row or not ws.max_column:
+            bounds = _dimension_bounds(ws)
+            if bounds:
+                min_col, min_row, max_col, max_row = bounds
+                return min_row, min_col, max_row, max_col
+            return 1, 1, 1, 1
         return ws.min_row, ws.min_column, ws.max_row, ws.max_column
 
     def cell_value(self, sheet: str, coord: str) -> object:
@@ -293,24 +361,27 @@ class OpenpyxlEngine(SpreadsheetEngine):
             values_only=True)]
 
     def header_map(self, sheet: str, row: int = 1) -> dict[str, str]:
-        ws = self._ws(sheet)
+        # Read the header row in one bulk call: ``ws.cell(...)`` per column
+        # re-parses the coordinate each time and is unavailable on a
+        # read-only worksheet.
+        _, max_column = self.dims(sheet)
+        header_row = self.read_block(sheet, row, 1, row, max_column)
         mapping: dict[str, str] = {}
         used: dict[str, int] = {}
-        for col in range(1, ws.max_column + 1):
-            value = ws.cell(row=row, column=col).value
+        for col, value in enumerate(header_row[0] if header_row else [], start=1):
             if value is None or str(value).strip() == "":
                 continue
             key = norm_header(value)
             if key in used:
                 used[key] += 1
-                mapping[key] = get_column_letter(col)
             else:
                 used[key] = 1
-                mapping[key] = get_column_letter(col)
+            mapping[key] = get_column_letter(col)
         return mapping
 
     # -- writing -----------------------------------------------------------
     def write_value(self, sheet: str, coord: str, value: object) -> None:
+        self._require_writable()
         ws = self._ws(sheet)
         _validate_coord(coord)
         _set_cell_value(ws[coord], value)
@@ -324,6 +395,7 @@ class OpenpyxlEngine(SpreadsheetEngine):
         times faster than repeated :meth:`write_value` calls on large blocks.
         Returns the number of rows written.
         """
+        self._require_writable()
         ws = self._ws(sheet)
         written = 0
         for row_offset, values in enumerate(rows):
@@ -334,7 +406,18 @@ class OpenpyxlEngine(SpreadsheetEngine):
             written += 1
         return written
 
+    def write_cells(self, sheet: str, cells: Iterable[tuple[int, int, object]]) -> int:
+        """Write ``(row, column, value)`` triples resolving the worksheet once."""
+        self._require_writable()
+        ws = self._ws(sheet)
+        written = 0
+        for row, column, value in cells:
+            _set_cell_value(ws.cell(row=int(row), column=int(column)), value)
+            written += 1
+        return written
+
     def write_row(self, sheet: str, row: int, values: Sequence[object]) -> None:
+        self._require_writable()
         ws = self._ws(sheet)
         for offset, value in enumerate(values, start=1):
             _set_cell_value(ws.cell(row=row, column=offset), value)
@@ -342,6 +425,7 @@ class OpenpyxlEngine(SpreadsheetEngine):
     def write_rows(self, sheet: str, start_row: int, rows: Iterable[Sequence[object]]) -> int:
         # Resolve the worksheet once: ``write_row`` would look it up again for
         # every row, which is pure overhead on large tables.
+        self._require_writable()
         ws = self._ws(sheet)
         written = 0
         for row_offset, row_values in enumerate(rows):
@@ -352,11 +436,12 @@ class OpenpyxlEngine(SpreadsheetEngine):
         return written
 
     def append_rows(self, sheet: str, rows: Iterable[Sequence[object]]) -> int:
+        max_row, max_column = self.dims(sheet)
         ws = self._ws(sheet)
-        start = ws.max_row + 1
+        start = max_row + 1
         # max_row is unreliable for empty sheets; normalise to 1 when blank.
-        if ws.max_row <= 1 and all(
-            ws.cell(row=1, column=c).value in (None, "") for c in range(1, ws.max_column + 1)
+        if max_row <= 1 and all(
+            ws.cell(row=1, column=c).value in (None, "") for c in range(1, max_column + 1)
         ):
             start = 1
         return self.write_rows(sheet, start, rows)
@@ -536,6 +621,20 @@ def get_spreadsheet_engine(prefer: str = "auto") -> SpreadsheetEngine:
         if prefer == "direct":
             raise
         raise EngineError(f"直接读写引擎不可用：{exc}") from exc
+
+
+def open_for_reading(path: str) -> SpreadsheetEngine:
+    """Open *path* for inspection only, using the fastest available path.
+
+    Source tables are never written back, so this uses openpyxl's streaming
+    read-only mode: it does not materialise a ``Cell`` object per coordinate,
+    which is what dominates the load time of a large sheet.  The caller must
+    still call :meth:`SpreadsheetEngine.close` — read-only workbooks keep the
+    file handle open until then.
+    """
+    engine = OpenpyxlEngine()
+    engine.open(path, read_only=True)
+    return engine
 
 
 def ensure_parent(path: str) -> None:

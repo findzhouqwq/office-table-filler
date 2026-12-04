@@ -16,7 +16,7 @@ Add-Type -AssemblyName System.Drawing
 
 $script:AppName = '表格批量填写工具'
 $script:AppId = 'TableFiller'
-$script:Version = '1.4.3'
+$script:Version = '1.4.4'
 # 发布清单验签公钥（对应私钥不随仓库分发，仅用于发布签名）
 $script:PublicKeyXml = '<RSAKeyValue><Modulus>sE+1Bbzi7iQjmIiv8Lw/8jcBwiRR7l0Cq1Vb3x3vIge/FcIdY8fjDxmNSdLOWnJ7/WB1coL2hF0zObDd6abmiSkoqyz/tVjhvEfkAvLHg7jMNeWZjw90b6FLx4HlXU9JeJC07hJj7YpJ0NLTzXOuwDUhb3+CCmb/mCJRWThex6EPyOMpOGyA18DgRIzwqlLP2Ww+DUUsjg6K9NTGl9mlrRSENO5RvOxUOvBkkfXyxPrkDp2pndHt0q/AKXJYLmckOWcRSJh4okgTd69owxOfwIFBiSU9A/ObP7BbgMQKqBO4cPmH1EzeEb9syodCL5s+SpsBHodXz+Nl8vj1uSuSICz2rUnixnnwn1wZKqoHl4wEnUXDBWmfQhKY+9bQylaYVCDIDQS9F6v4/MJY+5vD7xcKrZMo2zIx7OICUO0ThqSHZjqObTyewEpRHeV1V/wo48a0D/2HTUXAw/5fAq+st/F8C4X30gycDIC1bvjaIMupQLUK+pcZvW4Qh4y/ZJUp</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 $script:DefaultDir = Join-Path $env:LOCALAPPDATA 'Programs\TableFiller'
@@ -430,7 +430,11 @@ $jobScript = {
     $releaseBases = @(
         'https://ghfast.top/https://github.com/findzhouqwq/office-table-filler/releases/latest/download',
         'https://gh-proxy.com/https://github.com/findzhouqwq/office-table-filler/releases/latest/download',
-        'https://github.com/findzhouqwq/office-table-filler/releases/latest/download'
+        'https://github.com/findzhouqwq/office-table-filler/releases/latest/download',
+        # 旧版安装程序在 newer release 中找不到自身版本的清单，回退到按 tag 固定的资产
+        "https://ghfast.top/https://github.com/findzhouqwq/office-table-filler/releases/download/v$Version",
+        "https://gh-proxy.com/https://github.com/findzhouqwq/office-table-filler/releases/download/v$Version",
+        "https://github.com/findzhouqwq/office-table-filler/releases/download/v$Version"
     )
     $pythonSources = @(
         @{ Name = '华为云镜像'; Url = 'https://mirrors.huaweicloud.com/python/3.12.8/python-3.12.8-amd64.exe' },
@@ -516,6 +520,9 @@ $jobScript = {
                 if (-not $manifest.archive -or -not $manifest.archive.name -or -not $manifest.archive.sha256) {
                     throw '清单缺少 archive 字段'
                 }
+                if ([string]$manifest.version -ne $AssetVersion) {
+                    throw ('发布清单版本 {0} 与安装程序版本 {1} 不一致' -f $manifest.version, $AssetVersion)
+                }
                 Log ('发布清单已验签，版本 {0}。' -f $manifest.version)
                 Log '正在下载程序本体…'
                 Invoke-WebRequest -Uri ($base + '/' + $manifest.archive.name) -OutFile $ZipPath -UseBasicParsing -TimeoutSec 300
@@ -568,7 +575,11 @@ $jobScript = {
             $output = & $Path -c "import sys; print('.'.join(map(str, sys.version_info[:2])))" 2>$null
             if ($LASTEXITCODE -ne 0) { return $false }
             $ver = [version](($output | Select-Object -First 1).Trim())
-            return ($ver -ge [version]'3.10' -and $ver -lt [version]'3.14')
+            if (-not ($ver -ge [version]'3.10' -and $ver -lt [version]'3.14')) { return $false }
+            # onnxruntime / opencv 依赖 64 位解释器，32 位 Python 会导致依赖安装失败
+            $bits = & $Path -c "import struct; print(struct.calcsize('P') * 8)" 2>$null
+            if ($LASTEXITCODE -ne 0 -or [int]($bits | Select-Object -First 1) -ne 64) { return $false }
+            return $true
         } catch {
             return $false
         }
@@ -582,14 +593,19 @@ $jobScript = {
         }
         $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
         if ($pyLauncher) {
+            $launcherPaths = New-Object System.Collections.Generic.List[string]
             foreach ($v in @('3.12', '3.11', '3.10', '3.13')) {
                 try {
                     $versionArg = '-' + $v
                     $path = & $pyLauncher.Source $versionArg -c "import sys; print(sys.executable)" 2>$null
                     if ($LASTEXITCODE -eq 0 -and $path) {
-                        $candidates.Insert(0, $path.Trim())
+                        $launcherPaths.Add((($path | Select-Object -First 1)).Trim())
                     }
                 } catch { }
+            }
+            # 保持 3.12 → 3.11 → 3.10 → 3.13 的优先顺序
+            for ($i = $launcherPaths.Count - 1; $i -ge 0; $i--) {
+                $candidates.Insert(0, $launcherPaths[$i])
             }
         }
         foreach ($name in @('python.exe', 'python3.exe')) {
@@ -663,9 +679,13 @@ $jobScript = {
         if (Test-Path -LiteralPath $iconSource) {
             Copy-Item -LiteralPath $iconSource -Destination $iconTarget -Force
         }
-        Remove-Item -LiteralPath (Join-Path $InstallDir 'installer') -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $InstallDir 'tests') -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $InstallDir '__pycache__') -Recurse -Force -ErrorAction SilentlyContinue
+        # 安装运行时只保留程序本体，去掉开发/构建相关文件
+        foreach ($devItem in @('installer', 'tests', '.gitignore', '.github', 'build.bat',
+                'run.bat', 'demo.py', 'make_samples.py', 'AGENTS.md', 'HANDOVER.md')) {
+            Remove-Item -LiteralPath (Join-Path $InstallDir $devItem) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -LiteralPath $InstallDir -Filter '__pycache__' -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
         if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'app'))) {
             Fail '复制后的程序目录不完整。'
         }
@@ -681,7 +701,7 @@ $jobScript = {
             $process = Start-Process -FilePath $pythonInstaller `
                 -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_test=0', 'Include_launcher=1', 'SimpleInstall=1' `
                 -Wait -PassThru -NoNewWindow
-            if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) {
+            if ($process.ExitCode -notin @(0, 1638, 3010)) {
                 Fail ("Python 安装失败，退出码 {0}。" -f $process.ExitCode)
             }
             $python = Find-Python
@@ -823,7 +843,7 @@ param()
 Add-Type -AssemblyName System.Windows.Forms
 $dir = '__INSTALL_DIR__'
 $answer = [System.Windows.Forms.MessageBox]::Show(
-    "确定要卸载 表格批量填写工具 吗？`r`n`r`n程序目录：`r`n$dir`r`n`r`n是否同时删除用户模板和设置？`r`n选择“是”删除，选择“否”保留。",
+    "确定要卸载 表格批量填写工具 吗？`r`n`r`n程序目录：`r`n$dir`r`n`r`n是否同时删除用户模板和设置？`r`n选择「是」删除，选择「否」保留。",
     '卸载 表格批量填写工具',
     [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
     [System.Windows.Forms.MessageBoxIcon]::Question,
@@ -832,6 +852,8 @@ if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) { exit }
 
 if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
     Remove-Item -LiteralPath (Join-Path $env:APPDATA 'TableFiller') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'TableFiller') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath 'HKCU:\Software\TableFiller' -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $shortcutName = '表格批量填写工具.lnk'
@@ -891,7 +913,7 @@ $timer.Add_Tick({
             $message = $script:JobError
             if (-not $message) { $message = "安装未完成（任务状态：$state）。" }
             [System.Windows.Forms.MessageBox]::Show(
-                $message + "`r`n`r`n请查看安装日志后重试。",
+                $message + "`r`n`r`n安装日志：" + $script:LogPath + "`r`n`r`n请查看安装日志后重试。",
                 '安装失败',
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null

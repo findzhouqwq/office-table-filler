@@ -8,6 +8,28 @@
 
 ---
 
+## v1.4.4 — 安装程序可靠性与卸载修复
+
+在 v1.4.3 基础上修复安装/卸载流程中实际暴露的问题，并做少量体积与首次构建优化。
+
+- 卸载修复：生成的 `uninstall.ps1` 原先在提示文案里使用中文弯引号 `“”`，PowerShell 会把它
+  当作字符串定界符，导致脚本语法错误、从「设置 → 应用」卸载失败。改用 `「」`，卸载脚本可正常解析。
+- 发布下载回退：旧版安装程序只访问 `releases/latest/download`，一旦有新版本发布就找不到
+  自身版本的 `manifest-<版本>.json`。现在在最新版失败后回退到 `releases/download/v<版本>/`，
+  并校验清单版本与安装程序版本一致，避免装错版本。
+- Python 探测：修正通过 `py` 启动器收集候选时用 `Insert(0)` 造成的顺序反转（可能优先选中 3.13），
+  保持 3.12 → 3.11 → 3.10 → 3.13 的优先顺序；新增 64 位校验，避免 32 位解释器导致
+  onnxruntime / opencv 依赖安装失败；接受 Python 安装器 1638（已安装）退出码。
+- 环境自检：`python main.py --check` 在缺少 numpy 等依赖时不再抛 traceback，逐项报告缺失。
+- 失败提示：安装失败对话框直接显示日志文件路径，方便排查。
+- 安装体积：安装目录不再保留 `build.bat`、`run.bat`、`demo.py`、`make_samples.py`、
+  `AGENTS.md`、`HANDOVER.md` 等开发/构建文件。
+- 卸载清理：选择删除设置时，一并清理 `%LOCALAPPDATA%\TableFiller` 备份与
+  `HKCU\Software\TableFiller` 界面设置。
+- 首次构建：`build-setup.bat` 先确保 NuGet 提供程序并启用 TLS 1.2，减少 PowerShell Gallery 安装失败。
+
+---
+
 ## v1.4.3 — 读写性能与保存稳定性
 
 在 v1.4.2 基础上做了一轮读写路径优化，并修掉了偶发的保存失败；不改变用户操作方式。

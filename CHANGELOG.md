@@ -27,6 +27,7 @@
 - 卸载清理：选择删除设置时，一并清理 `%LOCALAPPDATA%\TableFiller` 备份与
   `HKCU\Software\TableFiller` 界面设置。
 - 首次构建：`build-setup.bat` 先确保 NuGet 提供程序并启用 TLS 1.2，减少 PowerShell Gallery 安装失败。
+- 仓库元数据：补充 MIT `LICENSE`，README 增加许可证与第三方依赖（PyMuPDF AGPL-3.0、PySide6 LGPL-3.0）说明。
 
 ---
 

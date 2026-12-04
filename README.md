@@ -276,3 +276,10 @@ python -m unittest discover -s tests -v
 - 图片是**照片 / 有透视变形**时，表格线检测会退化为按词聚类，建议先截成规整图片。
 - 直接读写引擎会保留单元格值与样式，但复杂对象（图表、透视表）请改用 COM 引擎。
 - Word / PPT 的表格行追加依赖 `python-docx` / `python-pptx` 能力，复杂模板建议在目标程序中检查。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)，Copyright (c) 2026 findzhouqwq。
+
+第三方依赖遵循各自许可证，其中 PyMuPDF 为 **AGPL-3.0**、PySide6 为 **LGPL-3.0**。
+如需闭源分发或商业使用，请先确认依赖许可证合规，或替换为许可兼容的组件。

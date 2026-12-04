@@ -39,14 +39,22 @@ def setup_logging() -> str:
 
 def check_environment() -> int:
     """Print which optional components are available."""
-    from app.core import ocr as ocr_module
-    from app.core.spreadsheet import available_engines
     print("== 表格批量填写工具 环境检查 ==")
-    engines = available_engines()
-    print(f"表格引擎：直接读写={'可用' if engines['openpyxl'] else '缺失'}，"
-          f"COM(Excel/WPS)={'可用' if engines['com'] else '缺失（将使用直接读写引擎）'}")
-    ocr = ocr_module.available_engines()
-    print(f"OCR 引擎：{', '.join(ocr) if ocr else '无（请安装 rapidocr-onnxruntime）'}")
+    try:
+        from app.core.spreadsheet import available_engines
+
+        engines = available_engines()
+        print(f"表格引擎：直接读写={'可用' if engines['openpyxl'] else '缺失'}，"
+              f"COM(Excel/WPS)={'可用' if engines['com'] else '缺失（将使用直接读写引擎）'}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"表格引擎：无法加载（{exc.__class__.__name__}: {exc}）")
+    try:
+        from app.core import ocr as ocr_module
+
+        ocr = ocr_module.available_engines()
+        print(f"OCR 引擎：{', '.join(ocr) if ocr else '无（请安装 rapidocr-onnxruntime）'}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"OCR 引擎：无法加载（{exc.__class__.__name__}: {exc}）")
     for module in ("openpyxl", "docx", "pptx", "cv2", "PIL", "pandas", "win32com"):
         try:
             __import__(module)

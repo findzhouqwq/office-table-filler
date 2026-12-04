@@ -4,11 +4,11 @@ setlocal
 cd /d "%~dp0"
 
 echo [build] 检查 ps2exe ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "if (-not (Get-Module -ListAvailable -Name ps2exe)) { Install-Module ps2exe -Scope CurrentUser -Force -AllowClobber -Repository PSGallery }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) { Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null }; if (-not (Get-Module -ListAvailable -Name ps2exe)) { Install-Module ps2exe -Scope CurrentUser -Force -AllowClobber -Repository PSGallery }"
 if errorlevel 1 goto :err
 
 echo [build] 编译无控制台安装程序 ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-ps2exe -inputFile '%~dp0TableFillerSetup.ps1' -outputFile '%~dp0TableFiller-Setup.exe' -noConsole -sta -iconFile '%~dp0TableFiller.ico' -title '表格批量填写工具 安装程序' -product '表格批量填写工具' -company 'findzhouqwq' -version '1.4.3.0'"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-ps2exe -inputFile '%~dp0TableFillerSetup.ps1' -outputFile '%~dp0TableFiller-Setup.exe' -noConsole -sta -iconFile '%~dp0TableFiller.ico' -title '表格批量填写工具 安装程序' -product '表格批量填写工具' -company 'findzhouqwq' -version '1.4.4.0'"
 if errorlevel 1 goto :err
 
 if not "%SIGN_PFX%"=="" goto :sign

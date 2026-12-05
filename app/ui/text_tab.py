@@ -20,8 +20,8 @@ from .common import pick_files, save_file, show_error, Worker, format_report
 from .mapping_widgets import PlanTable
 from .preview_dialog import show_preview
 from .template_bar import TemplateBar
-from .theme import (Card, CollapsibleCard, ghost_button, hint_label,
-                    primary_button)
+from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
+                    primary_button, run_bar)
 
 SOURCE_EXTS = ["数据 / PDF 文件 (*.csv *.txt *.tsv *.json *.xlsx *.xlsm *.pdf)",
                "所有文件 (*.*)"]
@@ -54,7 +54,7 @@ class TextTab(QWidget):
         self.target_edit.setReadOnly(True)
         self.target_edit.setPlaceholderText("尚未选择目标表格")
         row1.addWidget(self.target_edit, 1)
-        row1.addWidget(QPushButton("选择…", self, clicked=lambda: self._pick_target()))
+        row1.addWidget(QPushButton("选择表格…", self, clicked=lambda: self._pick_target()))
         tgrid.addLayout(row1)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("工作表"))
@@ -100,13 +100,12 @@ class TextTab(QWidget):
         files_page = QWidget()
         fgrid = QVBoxLayout(files_page)
         fgrid.setContentsMargins(0, 6, 0, 0)
-        self.source_list = QListWidget()
-        self.source_list.setAlternatingRowColors(True)
+        self.source_list = FileList("添加来源文件，或切换到「粘贴文本」。")
         fgrid.addWidget(self.source_list, 1)
         lbtns = QHBoxLayout()
         lbtns.addWidget(QPushButton("添加文件…", self, clicked=lambda: self._add_sources()))
         lbtns.addWidget(QPushButton("移除", self, clicked=lambda: self._remove_source()))
-        lbtns.addWidget(QPushButton("清空", self, clicked=lambda: self.source_list.clear()))
+        lbtns.addWidget(QPushButton("清空", self, clicked=lambda: self._clear_sources()))
         lbtns.addStretch(1)
         fgrid.addLayout(lbtns)
         self.source_tabs.addTab(files_page, "来源文件")
@@ -163,19 +162,12 @@ class TextTab(QWidget):
         splitter.setSizes([560, 460])
         root.addWidget(splitter, 3)
 
-        run = QHBoxLayout()
-        run.setSpacing(10)
         self.validate_btn = QPushButton("预览 / 校验")
         self.validate_btn.clicked.connect(self._preview_run)
-        run.addWidget(self.validate_btn)
         self.run_btn = primary_button("开始填表")
         self.run_btn.clicked.connect(self._run)
-        run.addWidget(self.run_btn)
-        run.addStretch(1)
-        self.status_label = QLabel("就绪。")
-        self.status_label.setObjectName("StatusText")
-        run.addWidget(self.status_label)
-        root.addLayout(run)
+        self.status_label = QLabel("导入数据或粘贴文本，并选择目标表格。")
+        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
 
         self.report_card = CollapsibleCard("执行报告", expanded=False)
         self.report_edit = QTextEdit()
@@ -232,6 +224,10 @@ class TextTab(QWidget):
     def _remove_source(self) -> None:
         for item in self.source_list.selectedItems():
             self.source_list.takeItem(self.source_list.row(item))
+        self._load_sources()
+
+    def _clear_sources(self) -> None:
+        self.source_list.clear()
         self._load_sources()
 
     def _load_sources(self) -> None:

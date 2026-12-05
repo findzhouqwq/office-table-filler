@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QSizePolicy, QTabWidget,
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel,
+                               QMainWindow, QMessageBox, QPushButton, QTabWidget,
                                QVBoxLayout, QWidget)
 
 from .. import __version__
@@ -14,7 +14,14 @@ from .cross_tab import CrossTab
 from .image_tab import ImageTab
 from .side_panel import SidePanel
 from .text_tab import TextTab
-from .theme import ACCENT, make_app_icon, ghost_button
+from .theme import make_app_icon, ghost_button
+
+
+WORKSPACES = (
+    (ImageTab, "图片识别", "识别图片和扫描件中的表格或字段，写入 Excel。"),
+    (TextTab, "文字填表", "粘贴文本或导入数据文件，将字段对应到 Excel 的目标列。"),
+    (CrossTab, "跨文件填表", "从多个源文件读取数据，批量填写 Excel、Word 或 PowerPoint。"),
+)
 
 
 class MainWindow(QMainWindow):
@@ -43,20 +50,28 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        root.addWidget(self._build_header())
-
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(22, 14, 22, 12)
-        content_layout.setSpacing(10)
+        workspace = QHBoxLayout()
+        workspace.setContentsMargins(0, 0, 0, 0)
+        workspace.setSpacing(0)
 
         self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.addTab(ImageTab(), "① 图片识别填表")
-        self.tabs.addTab(TextTab(), "② 文字填表")
-        self.tabs.addTab(CrossTab(), "③ 跨文件填表")
+        self.tabs.setObjectName("Workspaces")
+        self.tabs.tabBar().hide()
+        for page, title, _ in WORKSPACES:
+            self.tabs.addTab(page(), title)
+
+        workspace.addWidget(self._build_sidebar())
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(22, 14, 22, 14)
+        content_layout.setSpacing(12)
+        content_layout.addWidget(self._build_header())
         content_layout.addWidget(self.tabs, 1)
-        root.addWidget(content, 1)
+        workspace.addWidget(content, 1)
+        root.addLayout(workspace, 1)
+
+        self.tabs.currentChanged.connect(self._update_workspace)
+        self._update_workspace(self.tabs.currentIndex())
 
         self.setCentralWidget(central)
 
@@ -66,45 +81,69 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
 
+    def _build_sidebar(self) -> QWidget:
+        rail = QFrame()
+        rail.setObjectName("WorkspaceRail")
+        rail.setFixedWidth(178)
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(14, 18, 14, 14)
+        layout.setSpacing(6)
+
+        brand = QHBoxLayout()
+        brand.setSpacing(8)
+        logo = QLabel()
+        logo.setPixmap(make_app_icon(64).pixmap(32, 32))
+        brand.addWidget(logo)
+        name = QLabel("表格批量填写")
+        name.setObjectName("RailBrand")
+        brand.addWidget(name, 1)
+        layout.addLayout(brand)
+        layout.addSpacing(18)
+
+        self.navigation = QButtonGroup(self)
+        for index, (_, title, _) in enumerate(WORKSPACES):
+            button = QPushButton(title)
+            button.setObjectName("WorkspaceButton")
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            self.navigation.addButton(button, index)
+            layout.addWidget(button)
+        self.navigation.idClicked.connect(self.tabs.setCurrentIndex)
+        layout.addStretch(1)
+        version = QLabel(f"v{__version__}")
+        version.setObjectName("RailVersion")
+        layout.addWidget(version)
+        return rail
+
     def _build_header(self) -> QWidget:
-        header = QFrame()
-        header.setObjectName("Header")
-        header.setFixedHeight(68)
+        header = QWidget()
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        logo = QLabel()
-        logo.setPixmap(make_app_icon(72).pixmap(38, 38))
-        logo.setFixedSize(38, 38)
-        layout.addWidget(logo)
-
         titles = QVBoxLayout()
-        titles.setContentsMargins(0, 0, 0, 0)
         titles.setSpacing(1)
-        title = QLabel("表格批量填写工具")
-        title.setObjectName("AppTitle")
-        subtitle = QLabel("Office · WPS · OnlyOffice 批量填表")
-        subtitle.setObjectName("AppSubtitle")
-        titles.addWidget(title)
-        titles.addWidget(subtitle)
-        layout.addLayout(titles)
-
-        layout.addStretch(1)
-
-        version = QLabel(f"v{__version__}")
-        version.setObjectName("Pill")
-        layout.addWidget(version)
+        self.workspace_title = QLabel()
+        self.workspace_title.setObjectName("AppTitle")
+        self.workspace_hint = QLabel()
+        self.workspace_hint.setObjectName("AppSubtitle")
+        titles.addWidget(self.workspace_title)
+        titles.addWidget(self.workspace_hint)
+        layout.addLayout(titles, 1)
 
         side_button = ghost_button("填表助手")
         side_button.setToolTip("打开贴在屏幕右侧的填表助手（Ctrl+Shift+A）")
         side_button.clicked.connect(self._toggle_side_panel)
         layout.addWidget(side_button)
-
-        open_button = ghost_button("打开目标表格")
-        open_button.clicked.connect(self._open_target)
-        layout.addWidget(open_button)
         return header
+
+    def _update_workspace(self, index: int) -> None:
+        if index < 0:
+            return
+        _, title, hint = WORKSPACES[index]
+        self.navigation.button(index).setChecked(True)
+        self.workspace_title.setText(title)
+        self.workspace_hint.setText(hint)
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("文件(&F)")

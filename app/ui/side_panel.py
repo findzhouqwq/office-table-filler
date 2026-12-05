@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                                QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from .common import app_settings, confirm
-from .theme import ACCENT, primary_button, set_role
+from .theme import ACCENT, ACCENT_HOVER, ACCENT_PRESSED, primary_button, set_role
 from ..core.screen_copy import CopyBlock
 
 DEFAULT_FIELDS = ["姓名", "联系电话", "部门"]
@@ -153,11 +153,11 @@ class _Rail(QWidget):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         if self._hover:
-            gradient.setColorAt(0.0, QColor("#4338CA"))
-            gradient.setColorAt(1.0, QColor("#6D28D9"))
+            gradient.setColorAt(0.0, QColor(ACCENT_HOVER))
+            gradient.setColorAt(1.0, QColor(ACCENT_PRESSED))
         else:
             gradient.setColorAt(0.0, QColor(ACCENT))
-            gradient.setColorAt(1.0, QColor("#7C3AED"))
+            gradient.setColorAt(1.0, QColor(ACCENT_HOVER))
         path = QPainterPath()
         path.addRoundedRect(rect, 15, 15)
         painter.fillPath(path, gradient)

@@ -10,7 +10,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPixmap)
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QPushButton, QSizePolicy, QToolButton,
                                QVBoxLayout, QWidget)
 
@@ -18,19 +18,19 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
 # Palette
 # ---------------------------------------------------------------------------
 
-ACCENT = "#4F46E5"
-ACCENT_HOVER = "#4338CA"
-ACCENT_PRESSED = "#3730A3"
-ACCENT_SOFT = "#EEF2FF"
+ACCENT = "#146351"
+ACCENT_HOVER = "#104F41"
+ACCENT_PRESSED = "#0B4034"
+ACCENT_SOFT = "#E5F2EC"
 
-BG = "#F4F6FB"
+BG = "#F2F5F3"
 SURFACE = "#FFFFFF"
-SURFACE_ALT = "#F8FAFC"
-BORDER = "#E3E8F0"
-BORDER_STRONG = "#CBD5E1"
-TEXT = "#1F2937"
-TEXT_STRONG = "#111827"
-MUTED = "#6B7280"
+SURFACE_ALT = "#F8FAF9"
+BORDER = "#DCE5E0"
+BORDER_STRONG = "#C6D4CC"
+TEXT = "#23352E"
+TEXT_STRONG = "#172923"
+MUTED = "#546860"
 SUCCESS = "#10B981"
 WARNING = "#F59E0B"
 DANGER = "#EF4444"
@@ -45,21 +45,55 @@ def build_stylesheet() -> str:
         font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
         font-size: 13px;
         color: {TEXT};
-        outline: none;
     }}
 
     QMainWindow, #AppRoot, QDialog {{
         background: {BG};
     }}
 
-    /* ---------- top header ---------- */
-    QFrame#Header {{
-        background: {SURFACE};
+    /* ---------- workspace shell ---------- */
+    QFrame#WorkspaceRail {{
+        background: #19382F;
         border: none;
-        border-bottom: 1px solid {BORDER};
+    }}
+    QLabel#RailBrand {{
+        color: #F4FAF6;
+        font-size: 14px;
+        font-weight: 700;
+    }}
+    QLabel#RailVersion {{
+        color: #B1CBC0;
+        padding-left: 8px;
+        font-size: 12px;
+    }}
+    QPushButton#WorkspaceButton {{
+        background: transparent;
+        color: #D4E7DE;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 9px 12px;
+        min-height: 20px;
+        text-align: left;
+    }}
+    QPushButton#WorkspaceButton:hover {{
+        background: #23483C;
+    }}
+    QPushButton#WorkspaceButton:checked {{
+        background: #2D5547;
+        border-left: 3px solid #91D6B8;
+        padding-left: 10px;
+        color: #FFFFFF;
+        font-weight: 700;
+    }}
+    QPushButton#WorkspaceButton:focus {{
+        border-color: #91D6B8;
+    }}
+    QTabWidget#Workspaces::pane {{
+        border: 0;
+        top: 0;
     }}
     QLabel#AppTitle {{
-        font-size: 17px;
+        font-size: 24px;
         font-weight: 700;
         color: {TEXT_STRONG};
     }}
@@ -67,13 +101,16 @@ def build_stylesheet() -> str:
         font-size: 12px;
         color: {MUTED};
     }}
-    QLabel#Pill {{
-        background: {ACCENT_SOFT};
-        color: {ACCENT};
-        border-radius: 10px;
-        padding: 3px 10px;
-        font-size: 12px;
-        font-weight: 600;
+    QFrame#RunBar {{
+        background: {SURFACE};
+        border: 1px solid {BORDER};
+        border-radius: 8px;
+    }}
+    QPushButton:focus, QToolButton:focus {{
+        border-color: {ACCENT};
+    }}
+    QPushButton[role="primary"]:focus {{
+        border-color: {TEXT_STRONG};
     }}
 
     /* ---------- tabs ---------- */
@@ -99,7 +136,7 @@ def build_stylesheet() -> str:
         font-weight: 600;
     }}
     QTabBar::tab:hover {{
-        background: #E9EDF7;
+        background: #EAF0EC;
         color: {TEXT};
     }}
     QTabBar::tab:selected {{
@@ -114,10 +151,10 @@ def build_stylesheet() -> str:
         border: 1px solid {BORDER};
         border-radius: 12px;
     }}
-    QFrame#TemplateBar {{
-        background: {SURFACE};
+    QWidget#TemplateBar {{
+        background: {SURFACE_ALT};
         border: 1px solid {BORDER};
-        border-radius: 12px;
+        border-radius: 8px;
     }}
     QLabel#CardTitle {{
         font-size: 13px;
@@ -161,13 +198,13 @@ def build_stylesheet() -> str:
         font-weight: 600;
     }}
     QTabWidget#DetailTabs QTabBar::tab:hover {{
-        background: #F1F3FA;
+        background: #F1F5F2;
         color: {TEXT};
     }}
     QTabWidget#DetailTabs QTabBar::tab:selected {{
         background: {ACCENT_SOFT};
         color: {ACCENT};
-        border: 1px solid #E0E7FF;
+        border: 1px solid #D3E9DF;
     }}
     QTabWidget#DetailTabs QTabBar::tab:disabled {{
         color: #C3C8D2;
@@ -184,16 +221,16 @@ def build_stylesheet() -> str:
         min-height: 16px;
     }}
     QPushButton:hover {{
-        background: #F5F7FF;
-        border-color: #A5B4FC;
+        background: #F2F8F5;
+        border-color: #81AB9B;
     }}
     QPushButton:pressed {{
         background: {ACCENT_SOFT};
     }}
     QPushButton:disabled {{
         color: #A0A7B4;
-        background: #F3F5F9;
-        border-color: #E8ECF3;
+        background: #F1F4F2;
+        border-color: #DEE6E0;
     }}
     QPushButton[role="primary"] {{
         background: {ACCENT};
@@ -210,8 +247,8 @@ def build_stylesheet() -> str:
         background: {ACCENT_PRESSED};
     }}
     QPushButton[role="primary"]:disabled {{
-        background: #C7D2FE;
-        border-color: #C7D2FE;
+        background: #D3E9DF;
+        border-color: #D3E9DF;
         color: #FFFFFF;
     }}
     QPushButton[role="ghost"] {{
@@ -226,7 +263,7 @@ def build_stylesheet() -> str:
     }}
     QPushButton[role="outline"] {{
         background: {SURFACE};
-        border: 1px solid #C7D2FE;
+        border: 1px solid #D3E9DF;
         color: {ACCENT};
         font-weight: 700;
         padding: 8px 16px;
@@ -236,7 +273,7 @@ def build_stylesheet() -> str:
         border-color: {ACCENT};
     }}
     QPushButton[role="outline"]:pressed {{
-        background: #E0E7FF;
+        background: #D3E9DF;
     }}
     QPushButton[role="danger"] {{
         background: transparent;
@@ -256,11 +293,11 @@ def build_stylesheet() -> str:
         border-radius: 8px;
         padding: 6px 10px;
         min-height: 18px;
-        selection-background-color: #C7D2FE;
+        selection-background-color: #D3E9DF;
         selection-color: {TEXT_STRONG};
     }}
     QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
-        border-color: #A5B4FC;
+        border-color: #81AB9B;
     }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
         border: 1px solid {ACCENT};
@@ -296,7 +333,7 @@ def build_stylesheet() -> str:
         border: 1px solid {BORDER_STRONG};
         border-radius: 10px;
         padding: 8px;
-        selection-background-color: #C7D2FE;
+        selection-background-color: #D3E9DF;
     }}
     QTextEdit:focus, QPlainTextEdit:focus {{
         border: 1px solid {ACCENT};
@@ -307,7 +344,7 @@ def build_stylesheet() -> str:
         background: {SURFACE};
         border: 1px solid {BORDER};
         border-radius: 10px;
-        gridline-color: #EEF1F6;
+        gridline-color: #E7EEE9;
         alternate-background-color: {SURFACE_ALT};
         selection-background-color: {ACCENT_SOFT};
         selection-color: {TEXT_STRONG};
@@ -327,16 +364,16 @@ def build_stylesheet() -> str:
         padding: 5px 8px;
     }}
     QHeaderView::section {{
-        background: #F7F9FC;
-        color: #4B5563;
+        background: #EEF4F0;
+        color: #3D5B4F;
         border: none;
         border-bottom: 1px solid {BORDER};
-        border-right: 1px solid #EEF1F6;
+        border-right: 1px solid #E7EEE9;
         padding: 8px 8px;
         font-weight: 700;
     }}
     QTableCornerButton::section {{
-        background: #F7F9FC;
+        background: #EEF4F0;
         border: none;
     }}
 
@@ -373,7 +410,7 @@ def build_stylesheet() -> str:
         height: 10px;
     }}
     QSplitter::handle:hover {{
-        background: #E3E8F0;
+        background: #DCE5E0;
         border-radius: 3px;
     }}
 
@@ -383,12 +420,12 @@ def build_stylesheet() -> str:
         margin: 2px;
     }}
     QScrollBar::handle:vertical {{
-        background: #CBD5E1;
+        background: #C6D4CC;
         border-radius: 4px;
         min-height: 28px;
     }}
     QScrollBar::handle:vertical:hover {{
-        background: #A5B4FC;
+        background: #81AB9B;
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0;
@@ -399,7 +436,7 @@ def build_stylesheet() -> str:
         margin: 2px;
     }}
     QScrollBar::handle:horizontal {{
-        background: #CBD5E1;
+        background: #C6D4CC;
         border-radius: 4px;
         min-width: 28px;
     }}
@@ -415,7 +452,7 @@ def build_stylesheet() -> str:
     }}
     QFrame#PanelHeader {{
         background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-            stop:0 {ACCENT}, stop:0.55 #6366F1, stop:1 #7C3AED);
+            stop:0 {ACCENT}, stop:0.55 #1D7963, stop:1 #104F41);
         border: none;
         border-top-left-radius: 16px;
         border-top-right-radius: 16px;
@@ -455,7 +492,7 @@ def build_stylesheet() -> str:
     }}
     QFrame#PanelCard {{
         background: {SURFACE_ALT};
-        border: 1px solid #EDF1F7;
+        border: 1px solid #E3EBE5;
         border-radius: 12px;
     }}
     QLabel#PanelCardTitle {{
@@ -473,7 +510,7 @@ def build_stylesheet() -> str:
     }}
     QToolButton#PanelDetectButton {{
         background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-            stop:0 #6366F1, stop:1 #8B5CF6);
+            stop:0 #1D7963, stop:1 #146351);
         color: #FFFFFF;
         border: none;
         border-radius: 9px;
@@ -483,7 +520,7 @@ def build_stylesheet() -> str:
     }}
     QToolButton#PanelDetectButton:hover {{
         background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-            stop:0 {ACCENT}, stop:1 #7C3AED);
+            stop:0 {ACCENT}, stop:1 #104F41);
     }}
     QToolButton#PanelDetectButton:pressed {{
         background: {ACCENT_PRESSED};
@@ -541,7 +578,7 @@ def build_stylesheet() -> str:
     }}
     QLineEdit#FieldName:focus {{
         background: {SURFACE};
-        border: 1px solid #A5B4FC;
+        border: 1px solid #81AB9B;
     }}
     QLineEdit#FieldValue {{
         background: {SURFACE};
@@ -555,14 +592,14 @@ def build_stylesheet() -> str:
     QToolButton#RowCopyButton {{
         background: {ACCENT_SOFT};
         color: {ACCENT};
-        border: 1px solid #E0E7FF;
+        border: 1px solid #D3E9DF;
         border-radius: 7px;
         padding: 4px 8px;
         font-size: 11px;
         font-weight: 700;
     }}
     QToolButton#RowCopyButton:hover {{
-        background: #E0E7FF;
+        background: #D3E9DF;
     }}
     QToolButton#RowDeleteButton {{
         background: transparent;
@@ -692,13 +729,8 @@ class Card(QFrame):
             head = QHBoxLayout()
             head.setContentsMargins(0, 0, 0, 0)
             head.setSpacing(8)
-            bar = QFrame()
-            bar.setFixedSize(4, 15)
-            bar.setStyleSheet(
-                f"background: {ACCENT}; border-radius: 2px; border: none;")
             label = QLabel(title)
             label.setObjectName("CardTitle")
-            head.addWidget(bar)
             head.addWidget(label)
             if hint:
                 hint_label = QLabel(hint)
@@ -709,6 +741,40 @@ class Card(QFrame):
             self._layout.addLayout(head)
 
         self.body = self._layout
+
+
+class FileList(QListWidget):
+    """Show the next step in an empty file list without adding a fake item."""
+
+    def __init__(self, placeholder: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.placeholder = placeholder
+        self.setAccessibleDescription(placeholder)
+        self.setAlternatingRowColors(True)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.count():
+            return
+        painter = QPainter(self.viewport())
+        painter.setPen(QColor(MUTED))
+        painter.drawText(self.viewport().rect().adjusted(12, 6, -12, -6),
+                         Qt.AlignCenter | Qt.TextWordWrap, self.placeholder)
+        painter.end()
+
+
+def run_bar(status: QLabel, preview: QPushButton, run: QPushButton) -> QFrame:
+    bar = QFrame()
+    bar.setObjectName("RunBar")
+    layout = QHBoxLayout(bar)
+    layout.setContentsMargins(12, 6, 8, 6)
+    layout.setSpacing(8)
+    status.setObjectName("StatusText")
+    status.setWordWrap(True)
+    layout.addWidget(status, 1)
+    layout.addWidget(preview)
+    layout.addWidget(run)
+    return bar
 
 
 def section_title(text: str) -> QLabel:
@@ -816,8 +882,8 @@ def make_app_icon(size: int = 64) -> QIcon:
     painter.setRenderHint(QPainter.Antialiasing, True)
 
     gradient = QLinearGradient(QPointF(0, 0), QPointF(size, size))
-    gradient.setColorAt(0.0, QColor("#6366F1"))
-    gradient.setColorAt(1.0, QColor("#4338CA"))
+    gradient.setColorAt(0.0, QColor("#1D7963"))
+    gradient.setColorAt(1.0, QColor("#104F41"))
     path = QPainterPath()
     path.addRoundedRect(QRectF(2, 2, size - 4, size - 4), size * 0.24, size * 0.24)
     painter.fillPath(path, gradient)

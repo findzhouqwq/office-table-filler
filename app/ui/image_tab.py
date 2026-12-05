@@ -22,8 +22,8 @@ from .common import (format_report, pick_files, save_file, show_error, Worker)
 from .mapping_widgets import PlanTable, RuleTable
 from .preview_dialog import show_preview
 from .template_bar import TemplateBar
-from .theme import (Card, CollapsibleCard, ghost_button, hint_label,
-                    primary_button)
+from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
+                    primary_button, run_bar)
 
 IMAGE_EXTS = ["图片 / PDF (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.pdf)",
               "所有文件 (*.*)"]
@@ -59,7 +59,7 @@ class ImageTab(QWidget):
         self.target_edit.setReadOnly(True)
         self.target_edit.setPlaceholderText("尚未选择目标表格")
         row1.addWidget(self.target_edit, 1)
-        row1.addWidget(QPushButton("选择…", self, clicked=lambda: self._pick_target()))
+        row1.addWidget(QPushButton("选择表格…", self, clicked=lambda: self._pick_target()))
         tgrid.addLayout(row1)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("工作表"))
@@ -128,11 +128,10 @@ class ImageTab(QWidget):
         images_card = Card("图片 / PDF 列表")
         images_card.setMinimumHeight(110)
         igrid = images_card.body
-        self.image_list = QListWidget()
-        self.image_list.setAlternatingRowColors(True)
+        self.image_list = FileList("添加图片或 PDF 后，选择文件预览识别结果。")
         igrid.addWidget(self.image_list, 1)
         btns = QHBoxLayout()
-        self.add_btn = QPushButton("添加…")
+        self.add_btn = QPushButton("添加图片或 PDF…")
         self.add_btn.clicked.connect(self._add_images)
         self.remove_btn = QPushButton("移除")
         self.remove_btn.clicked.connect(lambda: self._remove_selected())
@@ -212,19 +211,12 @@ class ImageTab(QWidget):
         root.addWidget(splitter, 4)
 
         # ---- run bar ----
-        run = QHBoxLayout()
-        run.setSpacing(10)
         self.validate_btn = QPushButton("预览 / 校验")
         self.validate_btn.clicked.connect(self._preview_run)
-        run.addWidget(self.validate_btn)
         self.run_btn = primary_button("开始批量填表")
         self.run_btn.clicked.connect(self._run)
-        run.addWidget(self.run_btn)
-        run.addStretch(1)
-        self.status_label = QLabel("就绪。")
-        self.status_label.setObjectName("StatusText")
-        run.addWidget(self.status_label)
-        root.addLayout(run)
+        self.status_label = QLabel("添加图片或 PDF，并选择目标表格。")
+        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
 
         self.report_card = CollapsibleCard("执行报告", expanded=False)
         self.report_edit = QTextEdit()

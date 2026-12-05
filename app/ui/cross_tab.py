@@ -20,8 +20,8 @@ from .common import pick_files, pick_dir, show_error, Worker, format_report
 from .mapping_widgets import TargetTable
 from .preview_dialog import show_preview
 from .template_bar import TemplateBar
-from .theme import (Card, CollapsibleCard, ghost_button, hint_label,
-                    primary_button)
+from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
+                    primary_button, run_bar)
 
 SOURCE_EXTS = ["数据 / PDF 文件 (*.csv *.txt *.tsv *.json *.xlsx *.xlsm *.pdf)",
                "所有文件 (*.*)"]
@@ -65,11 +65,10 @@ class CrossTab(QWidget):
         files_page = QWidget()
         fgrid = QVBoxLayout(files_page)
         fgrid.setContentsMargins(0, 6, 0, 0)
-        self.source_list = QListWidget()
-        self.source_list.setAlternatingRowColors(True)
+        self.source_list = FileList("添加含有待填写数据的源文件。")
         fgrid.addWidget(self.source_list, 1)
         sbtns = QHBoxLayout()
-        sbtns.addWidget(QPushButton("添加…", self, clicked=lambda: self._add_sources()))
+        sbtns.addWidget(QPushButton("添加源文件…", self, clicked=lambda: self._add_sources()))
         sbtns.addWidget(QPushButton("移除", self, clicked=lambda: self._remove(self.source_list)))
         sbtns.addWidget(QPushButton("清空", self, clicked=lambda: self.source_list.clear()))
         sbtns.addStretch(1)
@@ -115,11 +114,10 @@ class CrossTab(QWidget):
         target_page = QWidget()
         tg = QVBoxLayout(target_page)
         tg.setContentsMargins(0, 6, 0, 0)
-        self.target_list = QListWidget()
-        self.target_list.setAlternatingRowColors(True)
+        self.target_list = FileList("添加用来填写的 Excel、Word 或 PowerPoint 文件。")
         tg.addWidget(self.target_list, 1)
         tbtns = QHBoxLayout()
-        tbtns.addWidget(QPushButton("添加…", self, clicked=lambda: self._add_targets()))
+        tbtns.addWidget(QPushButton("添加目标文件…", self, clicked=lambda: self._add_targets()))
         tbtns.addWidget(QPushButton("移除", self, clicked=lambda: self._remove(self.target_list)))
         tbtns.addWidget(QPushButton("清空", self, clicked=lambda: self.target_list.clear()))
         tbtns.addStretch(1)
@@ -162,19 +160,12 @@ class CrossTab(QWidget):
         map_card.body.addLayout(mbtns)
         root.addWidget(map_card, 2)
 
-        run = QHBoxLayout()
-        run.setSpacing(10)
         self.validate_btn = QPushButton("预览 / 校验")
         self.validate_btn.clicked.connect(self._preview_run)
-        run.addWidget(self.validate_btn)
         self.run_btn = primary_button("开始跨文件填表")
         self.run_btn.clicked.connect(self._run)
-        run.addWidget(self.run_btn)
-        run.addStretch(1)
-        self.status_label = QLabel("就绪。")
-        self.status_label.setObjectName("StatusText")
-        run.addWidget(self.status_label)
-        root.addLayout(run)
+        self.status_label = QLabel("添加源文件和目标文件，然后配置字段映射。")
+        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
 
         self.report_card = CollapsibleCard("结构信息 / 执行报告", expanded=False)
         self.info_edit = QTextEdit()

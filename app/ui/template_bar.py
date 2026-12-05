@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout,
-                               QInputDialog, QLabel, QMessageBox, QPushButton,
+                               QFrame, QInputDialog, QLabel, QMessageBox, QPushButton,
                                QWidget)
 
 from ..core import templates
@@ -12,7 +12,7 @@ from ..core.errors import AppError
 from .common import save_file, show_error, show_info
 
 
-class TemplateBar(QWidget):
+class TemplateBar(QFrame):
     """A combo box plus save/load/delete/import/export buttons.
 
     The owning tab receives :attr:`save_requested` and :attr:`load_requested`

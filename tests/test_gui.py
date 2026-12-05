@@ -46,6 +46,22 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(win.tabs.count(), 3)
         win.close()
 
+    def test_workspace_navigation_updates_current_page_and_heading(self):
+        from app.ui.main_window import MainWindow, WORKSPACES
+
+        win = MainWindow()
+        try:
+            for index, (page, title, _) in enumerate(WORKSPACES):
+                button = win.navigation.button(index)
+                button.click()
+                self.assertIsInstance(win.tabs.currentWidget(), page)
+                self.assertEqual(win.workspace_title.text(), title)
+                self.assertEqual(win.navigation.checkedId(), index)
+            win.tabs.setCurrentIndex(0)
+            self.assertEqual(win.navigation.checkedId(), 0)
+        finally:
+            win.close()
+
     def test_tabs_construct(self):
         from app.ui.image_tab import ImageTab
         from app.ui.text_tab import TextTab

@@ -109,6 +109,16 @@ def split_anchor(anchor: str) -> tuple[int, int]:
     return row, col
 
 
+def _append_start_row(engine: OpenpyxlEngine, sheet: str) -> int:
+    max_row, max_col = engine.dims(sheet)
+    if max_row > 1:
+        return max_row + 1
+    first_row = engine.read_block(sheet, 1, 1, 1, max_col)
+    if first_row and any(value is not None and value != "" for value in first_row[0]):
+        return 2
+    return 1
+
+
 def _copy_to_output(src: str, output: str) -> str:
     """Copy the template to *output* atomically, backing up an old result."""
     if not output or os.path.abspath(output) == os.path.abspath(src):
@@ -249,24 +259,22 @@ def fill_from_images(request: ImageFillRequest,
         try:
             sheet = request.sheet or engine.active()
             engine.set_active(sheet)
-            ws = engine.worksheet(sheet)
+            anchor_row, anchor_col = split_anchor((request.anchor or "A1").strip())
+            if request.append and not request.clear_sheet and (anchor_row, anchor_col) == (1, 1):
+                anchor_row = _append_start_row(engine, sheet)
+            if request.mode == "fields":
+                header_map = engine.header_map(sheet, request.header_row)
+                width = max(len(header_map), 1)
+                build_row = row_writer_from_plan(request.column_plan, header_map, width)
             if request.clear_sheet:
+                ws = engine.worksheet(sheet)
                 ws.delete_rows(1, ws.max_row)
                 ws.delete_cols(1, ws.max_column)
 
-            anchor_row, anchor_col = split_anchor(request.anchor)
-            if request.append and anchor_row == 1 and anchor_col == 1:
-                max_row, _ = engine.dims(sheet)
-                anchor_row = max_row + 1 if max_row > 1 else 1
-            header_map = engine.header_map(sheet, request.header_row)
-            width = max(len(header_map), anchor_col, 1)
-            # Resolved once: the field plan does not change per image.
-            build_row = row_writer_from_plan(request.column_plan, header_map, width)
-
             cursor_row = anchor_row
             for image_path in image_paths:
-                result = engine_ocr.recognize(image_path)
                 if request.mode == "fields":
+                    result = engine_ocr.recognize(image_path)
                     fields = extract_fields(result.text, request.extraction_rules)
                     if not fields and not request.extraction_rules:
                         fields = parse_labeled_lines(result.text)
@@ -355,18 +363,16 @@ def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = Non
     try:
         sheet = request.sheet or eng.active()
         eng.set_active(sheet)
-        ws = eng.worksheet(sheet)
+        header_map = eng.header_map(sheet, request.header_row)
+        plan = request.column_plan or default_plan(records, header_map)
+        width = max(len(header_map), len(plan), 1)
+        start_row = 1
         if request.clear_sheet:
+            ws = eng.worksheet(sheet)
             ws.delete_rows(1, ws.max_row)
             ws.delete_cols(1, ws.max_column)
-        header_map = eng.header_map(sheet, request.header_row)
-        width = max(len(header_map), 1)
-        if request.append:
-            start_row = ws.max_row + 1 if ws.max_row > 1 else 1
-        else:
-            start_row = 1
-        plan = request.column_plan or default_plan(records, header_map)
-        width = max(width, len(plan))
+        elif request.append:
+            start_row = _append_start_row(eng, sheet)
         # Resolve the plan once, then reuse it for every record.
         build_row = row_writer_from_plan(plan, header_map, width)
         pending: list[list[object]] = []

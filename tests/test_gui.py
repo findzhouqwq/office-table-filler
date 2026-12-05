@@ -53,6 +53,30 @@ class GuiSmokeTests(unittest.TestCase):
         for tab in (ImageTab(), TextTab(), CrossTab()):
             tab.close()
 
+    def test_text_tab_merges_imports_and_clears_removed_records(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from app.ui.text_tab import TextTab
+
+        tab = TextTab()
+        try:
+            with TemporaryDirectory() as directory:
+                first = Path(directory) / "first.csv"
+                second = Path(directory) / "second.csv"
+                first.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+                second.write_text("姓名,部门\n李四,财务\n", encoding="utf-8-sig")
+                tab.source_list.addItems([str(first), str(second)])
+                tab._load_sources()
+                self.assertEqual(tab.headers, ["姓名", "工号", "部门"])
+                self.assertEqual([row["姓名"] for row in tab.records], ["张三", "李四"])
+                self.assertEqual(tab.preview_table.rowCount(), 2)
+                tab._apply_template_data({})
+                self.assertEqual(tab._build_request().records, [])
+                self.assertEqual(tab.preview_table.rowCount(), 0)
+        finally:
+            tab.close()
+
     def test_side_panel_behaviour(self):
         from app.ui.side_panel import SidePanel
 

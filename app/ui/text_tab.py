@@ -10,9 +10,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
                                QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
 
 from ..core import templates
-from ..core.data_io import load_table
 from ..core.errors import AppError
-from ..core.filler import TextFillRequest, fill_from_text
+from ..core.filler import TextFillRequest, fill_from_text, merge_sources
 from ..core.mapping import auto_map_headers
 from ..core.models import FieldMapping
 from ..core.preview import build_text_preview
@@ -237,21 +236,28 @@ class TextTab(QWidget):
 
     def _load_sources(self) -> None:
         paths = self._sources()
-        if not paths:
-            return
+        self.headers = []
+        self.records = []
         try:
-            table = load_table(paths[0])
-            self.headers = table.headers
-            self.records = table.as_records()
+            if paths:
+                table = merge_sources(paths, "", 1)
+                self.headers = table.headers
+                self.records = table.as_records()
         except Exception as exc:
+            self._render_preview()
+            self.status_label.setText("读取来源失败，请检查文件后重新导入。")
             show_error(self, "读取来源失败", str(exc))
             return
+        self.status_label.setText(
+            f"已载入 {len(paths)} 个文件，共 {len(self.records)} 行 / {len(self.headers)} 列。"
+            if paths else "未导入文件，可以粘贴文本填表。")
         self._render_preview()
-        self.status_label.setText(f"已载入 {len(self.records)} 行 / {len(self.headers)} 列。")
 
     def _render_preview(self) -> None:
         self.preview_table.clear()
         if not self.headers:
+            self.preview_table.setRowCount(0)
+            self.preview_table.setColumnCount(0)
             return
         self.preview_table.setRowCount(min(len(self.records), 200))
         self.preview_table.setColumnCount(len(self.headers))
@@ -281,8 +287,6 @@ class TextTab(QWidget):
     def _build_request(self) -> TextFillRequest:
         text = self.text_edit.toPlainText()
         records = list(self.records)
-        if not records and text.strip():
-            records = []
         return TextFillRequest(
             text=text,
             records=records,
@@ -382,8 +386,7 @@ class TextTab(QWidget):
         self.clear_box.setChecked(bool(data.get("clear_sheet", False)))
         self.plan_table.load(
             [FieldMapping.from_dict(item) for item in data.get("column_plan", [])])
-        if self._sources():
-            self._load_sources()
+        self._load_sources()
 
     def _save_template(self, name: str) -> None:
         try:

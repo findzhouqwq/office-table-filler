@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from . import pdf_io
 from .errors import AppError
 from .filler import (default_plan, entries_for_target, merge_sources,
-                     preview_image, row_writer_from_plan, text_to_records)
+                     preview_image, row_writer_from_plan, split_anchor, text_to_records)
 from .mapping import extract_fields, parse_labeled_lines
 from .ocr import OcrEngine, get_ocr_engine
 from .utils import clean_text, norm_header
@@ -59,23 +59,16 @@ def _target_info(path: str, sheet: str, header_row: int) -> tuple[list[str], dic
 
     engine = open_for_reading(path)
     try:
-        names = engine.sheets()
-        target = sheet or names[0]
-        if target not in names:
-            lowered = {name.lower(): name for name in names}
-            if target.lower() not in lowered:
-                raise AppError(f"找不到工作表：{target}")
-            target = lowered[target.lower()]
+        target = engine.sheet_name(sheet)
         _, max_col = engine.dims(target)
         row = engine.read_block(target, header_row, 1, header_row, max_col)
         display: list[str] = []
         header_map: dict[str, str] = {}
         for col, raw in enumerate(row[0] if row else [], start=1):
             value = clean_text(raw)
-            if not value:
-                continue
-            display.append(value)
-            header_map.setdefault(norm_header(value), get_column_letter(col))
+            display.append(value or f"列{col}")
+            if raw is not None and str(raw).strip():
+                header_map[norm_header(raw)] = get_column_letter(col)
         return display, header_map
     finally:
         engine.close()
@@ -121,6 +114,11 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
         result.issues.error(str(exc))
         return result
 
+    if request.mode == "fields" and request.column_plan:
+        result.issues.extend(validate_field_plan(request.column_plan, header_map))
+        if not result.ok:
+            return result
+
     engine_pref = request.ocr_engine or "auto"
     try:
         engine = ocr_engine or get_ocr_engine(engine_pref)
@@ -137,9 +135,11 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
             result.issues.warning("没有可预览的图片或 PDF 页面。")
             return result
         cursor = 1
-        width = max(len(display), 1)
-        # Resolve the plan once; the OCR path used to redo it for every image.
-        build_row = row_writer_from_plan(request.column_plan, header_map, width)
+        if request.mode == "fields":
+            build_row = row_writer_from_plan(request.column_plan, header_map, len(header_map))
+        else:
+            _, anchor_col = split_anchor((request.anchor or "A1").strip())
+            offset = anchor_col - 1
         for path in paths:
             name = os.path.basename(path)
             if request.mode == "fields":
@@ -156,10 +156,6 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
                 if not matrix:
                     result.issues.warning(f"{name}：未识别到表格内容。")
                     continue
-                anchor = (request.anchor or "A1").strip().upper()
-                from .filler import split_anchor
-                _, anchor_col = split_anchor(anchor)
-                offset = anchor_col - 1
                 for row in matrix:
                     trimmed = [clean_text(v) for v in row]
                     if not any(trimmed):
@@ -203,14 +199,14 @@ def build_text_preview(request) -> PreviewResult:
         display, header_map = _target_info(request.target_path, request.sheet,
                                            max(1, request.header_row))
     except AppError as exc:
-        display, header_map = [], {}
+        result.issues.error(str(exc))
+        return result
 
     result.issues.extend(validate_text_request(request, records, header_map))
+    if not result.ok:
+        return result
     plan = request.column_plan or default_plan(records, header_map)
-    if plan:
-        result.issues.extend(validate_field_plan(plan, header_map))
-
-    width = max(len(display), len(plan), 1)
+    width = max(len(header_map), len(plan), 1)
     total = 0
     # Resolve the plan once instead of once per row.
     build_row = row_writer_from_plan(plan, header_map, width)
@@ -226,6 +222,7 @@ def build_text_preview(request) -> PreviewResult:
         if len(result.rows) < MAX_PREVIEW_ROWS:
             result.rows.append([clean_text(v) for v in row])
     result.total_rows = total
+    width = max(len(display), max((len(row) for row in result.rows), default=width))
     result.headers = _make_headers(display, width)
     result.rows = [row + [""] * (width - len(row)) for row in result.rows]
     result.summary = f"源数据 {len(records)} 行，目标 {len(plan)} 列，将追加/写入到 "

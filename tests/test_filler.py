@@ -2,12 +2,16 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from openpyxl import Workbook, load_workbook
 
 from app.core.filler import (ImageFillRequest, TextFillRequest,
                              CrossFillRequest, fill_from_images, fill_from_text,
                              fill_cross_files)
 from app.core.models import ExtractionRule, FieldMapping, MappingEntry, TargetRef
 from app.core.ocr import ManualOcrEngine
+from app.core.preview import build_image_preview, build_text_preview
 
 
 class FillerTests(unittest.TestCase):
@@ -53,6 +57,60 @@ class FillerTests(unittest.TestCase):
         self.assertEqual(eng.cell_value("员工表", "B4"), "E010")
         eng.close()
 
+    def test_text_preview_and_append_use_active_sheet_and_physical_columns(self):
+        target = self._out("single_header.xlsx")
+        wb = Workbook()
+        ws = wb.create_sheet("目标")
+        ws.append(["姓名", None, "部门"])
+        wb.active = ws
+        wb.save(target)
+        wb.close()
+
+        request = TextFillRequest(target_path=target, records=[{"部门": "财务"}])
+        preview = build_text_preview(request)
+        self.assertTrue(preview.ok, preview.issues.to_text())
+        self.assertEqual(preview.headers, ["姓名", "列2", "部门"])
+        self.assertEqual(preview.rows, [["", "", "财务"]])
+        fill_from_text(request)
+
+        with open(target, "rb") as stream:
+            result = load_workbook(stream)
+            self.assertEqual(result["目标"]["C1"].value, "部门")
+            self.assertEqual(result["目标"]["C2"].value, "财务")
+            self.assertEqual(result.worksheets[0]["A1"].value, None)
+            result.close()
+
+    def test_text_preview_shows_mapping_errors(self):
+        target = os.path.join(self.samples, "samples", "target.xlsx")
+        preview = build_text_preview(TextFillRequest(
+            target_path=target, records=[{"姓名": "李四"}],
+            column_plan=[FieldMapping(target="不存在", source="姓名")],
+        ))
+        self.assertFalse(preview.ok)
+        self.assertIn("不存在", preview.issues.to_text())
+
+    def test_image_fields_preview_and_fill_resolve_headers_before_clearing(self):
+        target = self._out("clear_fields.xlsx")
+        wb = Workbook()
+        wb.active.append(["姓名", None, "部门"])
+        wb.save(target)
+        wb.close()
+        engine = ManualOcrEngine([], text="部门：财务")
+        request = ImageFillRequest(
+            target_path=target, mode="fields", clear_sheet=True,
+            images=[os.path.join(self.samples, "samples", "table.png")],
+            column_plan=[FieldMapping(target="部门", source="部门")],
+        )
+        preview = build_image_preview(request, ocr_engine=engine)
+        self.assertTrue(preview.ok, preview.issues.to_text())
+        self.assertEqual(preview.rows, [["", "", "财务"]])
+        fill_from_images(request, ocr_engine=engine)
+        with open(target, "rb") as stream:
+            result = load_workbook(stream)
+            self.assertEqual(result.active["C1"].value, "财务")
+            self.assertIsNone(result.active["C2"].value)
+            result.close()
+
     def test_image_fields_mode(self):
         target = os.path.join(self.samples, "samples", "target.xlsx")
         out = self._out("img_fields.xlsx")
@@ -82,10 +140,14 @@ class FillerTests(unittest.TestCase):
             y = row * 133 + 45
             words.append((text, x, y, 120, 40))
         engine = ManualOcrEngine(words, text="")
-        report = fill_from_images(ImageFillRequest(
-            images=[os.path.join(self.samples, "samples", "table.png")],
-            target_path=out, output_path=out, mode="grid", append=True,
-        ), ocr_engine=engine)
+        with patch.object(engine, "recognize", wraps=engine.recognize) as recognize, \
+             patch.object(engine, "recognize_with_image", wraps=engine.recognize_with_image) as with_image:
+            report = fill_from_images(ImageFillRequest(
+                images=[os.path.join(self.samples, "samples", "table.png")],
+                target_path=out, output_path=out, mode="grid", append=True,
+            ), ocr_engine=engine)
+            recognize.assert_not_called()
+            with_image.assert_called_once()
         self.assertGreater(report.written, 0)
         from app.core.spreadsheet import OpenpyxlEngine
         eng = OpenpyxlEngine(); eng.open(out)

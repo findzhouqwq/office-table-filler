@@ -18,7 +18,8 @@ from ..core.filler import ImageFillRequest, preview_image
 from ..core.models import ExtractionRule, FieldMapping
 from ..core.preview import build_image_preview
 from ..core.utils import clean_text
-from .common import (format_report, pick_files, save_file, show_error, Worker)
+from .common import (format_report, pick_files, running_workers, save_file,
+                     show_error, start_worker, stop_workers, Worker)
 from .mapping_widgets import PlanTable, RuleTable
 from .preview_dialog import show_preview
 from .template_bar import TemplateBar
@@ -35,6 +36,8 @@ class ImageTab(QWidget):
         super().__init__(parent)
         self.images: list[str] = []
         self.worker: Worker | None = None
+        self._workers: list[Worker] = []
+        self._pending_run = False
         self._build()
 
     # -- UI -----------------------------------------------------------------
@@ -267,6 +270,9 @@ class ImageTab(QWidget):
     def _load_sheets(self, path: str) -> None:
         from ..core.spreadsheet import open_for_reading
         engine = None
+        # Drop the old list first: keeping it after a failed load would let a
+        # run target a sheet name from a different workbook.
+        self.sheet_combo.clear()
         try:
             engine = open_for_reading(path)
             names = engine.sheets()
@@ -276,7 +282,6 @@ class ImageTab(QWidget):
         finally:
             if engine is not None:
                 engine.close()
-        self.sheet_combo.clear()
         self.sheet_combo.addItems(names)
 
     def _add_images(self) -> None:
@@ -300,15 +305,25 @@ class ImageTab(QWidget):
         if not items:
             QMessageBox.information(self, "提示", "请先添加图片。")
             return
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
         path = items[0].text()
         self.status_label.setText(f"正在识别 {path} …")
         engine_pref = self.engine_combo.currentText()
         if engine_pref == "自动":
             engine_pref = "auto"
-        self.worker = Worker(preview_image, path, None, engine_pref, parent=self)
-        self.worker.finished_ok.connect(self._on_preview)
-        self.worker.failed.connect(self._on_fail)
-        self.worker.start()
+        self._preview_btn_busy(True)
+        worker = start_worker(
+            self, lambda progress=None, should_stop=None: preview_image(path, None, engine_pref),
+            on_done=self._on_preview, on_fail=self._on_fail,
+            on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
+        if worker is None:
+            self._preview_btn_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+
+    def _preview_btn_busy(self, busy: bool) -> None:
+        self.preview_btn.setEnabled(not busy)
 
     def _on_preview(self, data: dict) -> None:
         self.status_label.setText(
@@ -338,6 +353,18 @@ class ImageTab(QWidget):
     def _on_fail(self, message: str) -> None:
         self.status_label.setText("识别失败。")
         show_error(self, "识别失败", message)
+
+    def _on_cancelled(self) -> None:
+        self.status_label.setText("已取消。")
+
+    def _on_worker_finished(self) -> None:
+        self._set_busy(False)
+        self._preview_btn_busy(False)
+        if self._pending_run:
+            self._pending_run = False
+            # Give the finished thread a moment to be fully reaped before the
+            # next one starts (the guard refuses to run two at once).
+            QTimer.singleShot(0, self._run)
 
     # -- run ---------------------------------------------------------------
     def _build_request(self) -> ImageFillRequest | None:
@@ -374,6 +401,9 @@ class ImageTab(QWidget):
         self.validate_btn.setEnabled(not busy)
 
     def _run(self) -> None:
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
         request = self._build_request()
         if request is None:
             return
@@ -381,18 +411,24 @@ class ImageTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在批量识别并填表…")
 
-        def job(progress=lambda *_: None):
+        def job(progress=lambda *_: None, should_stop=lambda: False):
             engine = ocr_module.get_ocr_engine(engine_pref)
             from ..core.filler import fill_from_images
-            return fill_from_images(request, ocr_engine=engine)
+            return fill_from_images(request, ocr_engine=engine,
+                                    should_stop=should_stop)
 
-        self.worker = Worker(job, parent=self)
-        self.worker.finished_ok.connect(self._on_done)
-        self.worker.failed.connect(self._on_fail)
-        self.worker.finished.connect(lambda: self._set_busy(False))
-        self.worker.start()
+        worker = start_worker(self, job, on_done=self._on_done,
+                              on_fail=self._on_fail,
+                              on_cancelled=self._on_cancelled,
+                              on_finished=self._on_worker_finished)
+        if worker is None:
+            self._set_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
 
     def _preview_run(self) -> None:
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
         request = self._build_request()
         if request is None:
             return
@@ -400,22 +436,26 @@ class ImageTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在生成预览（OCR）…")
 
-        def job(progress=lambda *_: None):
+        def job(progress=lambda *_: None, should_stop=lambda: False):
             engine = ocr_module.get_ocr_engine(engine_pref)
-            return build_image_preview(request, ocr_engine=engine)
+            return build_image_preview(request, ocr_engine=engine,
+                                       should_stop=should_stop)
 
-        self.worker = Worker(job, parent=self)
-        self.worker.finished_ok.connect(self._on_preview_result)
-        self.worker.failed.connect(self._on_fail)
-        self.worker.finished.connect(lambda: self._set_busy(False))
-        self.worker.start()
+        worker = start_worker(self, job, on_done=self._on_preview_result,
+                              on_fail=self._on_fail,
+                              on_cancelled=self._on_cancelled,
+                              on_finished=self._on_worker_finished)
+        if worker is None:
+            self._set_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
 
     def _on_preview_result(self, result) -> None:
         self.status_label.setText(
             f"预览完成：预计写入 {result.total_rows} 行，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
-            self._run()
+            # The preview thread is still winding down; run after it finished.
+            self._pending_run = True
 
     def _on_done(self, report) -> None:
         self.status_label.setText(f"完成：写入 {report.written} 处。")
@@ -495,6 +535,4 @@ class ImageTab(QWidget):
         self.status_label.setText(f"已应用模板：{name}")
 
     def on_before_close(self) -> bool:
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.wait(3000)
-        return True
+        return stop_workers(self)

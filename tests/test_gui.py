@@ -7,11 +7,22 @@ Run with::
 
 import os
 import sys
+import time
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
+
+
+def wait_for_worker(tab, timeout=10.0):
+    """Pump Qt events until the tab's background worker has finished."""
+    deadline = time.monotonic() + timeout
+    while getattr(tab, "worker", None) is not None and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    QApplication.processEvents()
+    return getattr(tab, "worker", None) is None
 
 
 class GuiSmokeTests(unittest.TestCase):
@@ -84,6 +95,7 @@ class GuiSmokeTests(unittest.TestCase):
                 second.write_text("姓名,部门\n李四,财务\n", encoding="utf-8-sig")
                 tab.source_list.addItems([str(first), str(second)])
                 tab._load_sources()
+                self.assertTrue(wait_for_worker(tab), "读取来源未在超时内完成")
                 self.assertEqual(tab.headers, ["姓名", "工号", "部门"])
                 self.assertEqual([row["姓名"] for row in tab.records], ["张三", "李四"])
                 self.assertEqual(tab.preview_table.rowCount(), 2)
@@ -337,6 +349,82 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertFalse(win.side_panel.isVisible())
         self.assertFalse(win._side_action.isChecked())
         win.close()
+
+
+class WorkerLifecycleTests(unittest.TestCase):
+    """A running QThread must be cancelled and awaited, never destroyed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv)
+
+    def test_cancel_reaches_the_job_and_stop_waits_for_exit(self):
+        import threading
+
+        from app.ui.common import Worker, stop_workers
+
+        started = threading.Event()
+
+        def job(should_stop=lambda: False):
+            started.set()
+            while not should_stop():
+                time.sleep(0.01)
+            return "done"
+
+        worker = Worker(job)
+
+        class Owner:
+            pass
+
+        owner = Owner()
+        owner._workers = [worker]
+        worker.start()
+        self.assertTrue(started.wait(2))
+        self.assertTrue(stop_workers(owner, timeout_ms=3000))
+        self.assertFalse(worker.isRunning())
+        self.assertTrue(worker.cancel_requested)
+
+    def test_stop_workers_reports_a_thread_that_did_not_stop(self):
+        import threading
+
+        from app.ui.common import Worker, stop_workers
+
+        started = threading.Event()
+
+        def job():
+            started.set()
+            time.sleep(0.6)
+
+        worker = Worker(job)
+
+        class Owner:
+            pass
+
+        owner = Owner()
+        owner._workers = [worker]
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertFalse(stop_workers(owner, timeout_ms=50))
+        finally:
+            worker.wait(3000)
+
+    def test_main_window_refuses_to_close_while_a_tab_keeps_a_worker(self):
+        from PySide6.QtGui import QCloseEvent
+
+        from app.ui.main_window import MainWindow
+
+        win = MainWindow()
+        tab = win.tabs.widget(0)
+        original = tab.on_before_close
+        tab.on_before_close = lambda: False
+        try:
+            event = QCloseEvent()
+            win.closeEvent(event)
+            self.assertFalse(event.isAccepted())
+        finally:
+            tab.on_before_close = original
+            win.close()
 
 
 if __name__ == "__main__":

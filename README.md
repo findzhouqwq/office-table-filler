@@ -76,12 +76,13 @@ Linux：`~/.config/TableFiller/templates`），可用环境变量 `TABLE_FILLER_
 1. **直接读写引擎（默认，始终可用）** —— 用 openpyxl / python-docx / python-pptx 直接读写 OOXML 文件。
    Office、WPS、OnlyOffice 都使用同一套 `.xlsx / .docx / .pptx` 格式，因此**三者通吃**，
    不需要 Office 正在运行。
-2. **COM 引擎（可选，自动检测）** —— 当检测到已安装 Microsoft Excel 或 WPS 表格时，
-   自动通过 Windows COM 驱动真实程序填写。适合需要保留复杂格式 / 公式 / 图表的场景。
+2. **COM 引擎（可选，核心层提供）** —— 检测到已安装 Microsoft Excel 或 WPS 表格时，
+   可以通过 Windows COM 驱动真实程序；打开工作簿前会强制禁用宏
+   （`AutomationSecurity = ForceDisable`），避免来源不明的 `.xlsm` 执行宏。
 
-> 建议：默认的“直接读写”引擎覆盖绝大多数需求；当文件里有图表、透视表等复杂对象、
-> 或需要“开着 Excel 实时刷新”时，安装 Office / WPS 后会自动启用 COM 引擎。
-> 工具会优先用 COM 引擎，失败时回退到直接读写。
+> 说明：当前界面的三种填表流程统一使用「直接读写」引擎，不会启动 Office / WPS；
+> COM 引擎保留给脚本或后续扩展使用。直接读写引擎不保留图表、透视表等复杂对象，
+> 需要保留时请在 Office / WPS 中打开结果复核。
 
 ## 图形化安装程序（推荐）
 
@@ -274,5 +275,6 @@ python -m unittest discover -s tests -v
 ## 已知限制
 
 - 图片是**照片 / 有透视变形**时，表格线检测会退化为按词聚类，建议先截成规整图片。
-- 直接读写引擎会保留单元格值与样式，但复杂对象（图表、透视表）请改用 COM 引擎。
+- 直接读写引擎会保留单元格值与样式，但复杂对象（图表、透视表）不会被保留；
+  当前界面不自动切换到 COM 引擎，需要这些对象时请在 Office / WPS 中复核结果。
 - Word / PPT 的表格行追加依赖 `python-docx` / `python-pptx` 能力，复杂模板建议在目标程序中检查。

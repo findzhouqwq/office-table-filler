@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel,
                                QVBoxLayout, QWidget)
 
 from .. import __version__
-from .common import app_settings, confirm
+from .common import app_settings, confirm, running_workers
 from .cross_tab import CrossTab
 from .image_tab import ImageTab
 from .side_panel import SidePanel
@@ -258,8 +258,7 @@ class MainWindow(QMainWindow):
 
     def _has_running_workers(self) -> bool:
         for index in range(self.tabs.count()):
-            worker = getattr(self.tabs.widget(index), "worker", None)
-            if worker is not None and worker.isRunning():
+            if running_workers(self.tabs.widget(index)):
                 return True
         return False
 
@@ -269,11 +268,22 @@ class MainWindow(QMainWindow):
         ):
             event.ignore()
             return
+        # A running QThread must never be destroyed with its parent widget:
+        # Qt aborts the process.  Tabs cancel their jobs and report whether the
+        # thread really exited; if it did not, keep the window open.
+        still_running = False
         for index in range(self.tabs.count()):
             widget = self.tabs.widget(index)
             closer = getattr(widget, "on_before_close", None)
-            if callable(closer):
-                closer()
+            if callable(closer) and closer() is False:
+                still_running = True
+        if still_running:
+            event.ignore()
+            # No modal dialog here: the user already confirmed the exit, and a
+            # blocking box inside closeEvent is both annoying and untestable.
+            self.statusBar().showMessage(
+                "已请求取消正在执行的任务，但它还没有结束；请稍等片刻后再关闭窗口。", 8000)
+            return
         if self.side_panel is not None:
             self.side_panel.hide_panel()
         app_settings().setValue("window/geometry", self.saveGeometry())

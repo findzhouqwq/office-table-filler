@@ -10,9 +10,10 @@ import os
 from dataclasses import dataclass, field
 
 from . import pdf_io
-from .errors import AppError
+from .errors import AppError, CancelledError
 from .filler import (default_plan, entries_for_target, merge_sources,
-                     preview_image, row_writer_from_plan, split_anchor, text_to_records)
+                     preview_image, raise_if_cancelled, row_writer_from_plan,
+                     split_anchor, text_to_records)
 from .mapping import extract_fields, parse_labeled_lines
 from .ocr import OcrEngine, get_ocr_engine
 from .utils import clean_text, norm_header
@@ -68,7 +69,8 @@ def _target_info(path: str, sheet: str, header_row: int) -> tuple[list[str], dic
             value = clean_text(raw)
             display.append(value or f"列{col}")
             if raw is not None and str(raw).strip():
-                header_map[norm_header(raw)] = get_column_letter(col)
+                # First occurrence wins, exactly like the write engine.
+                header_map.setdefault(norm_header(raw), get_column_letter(col))
         return display, header_map
     finally:
         engine.close()
@@ -79,6 +81,26 @@ def _make_headers(display: list[str], width: int) -> list[str]:
     for index in range(len(headers) + 1, width + 1):
         headers.append(f"列{index}")
     return headers
+
+
+def _duplicate_headers(headers: list[str]) -> list[str]:
+    """Return display headers that appear more than once (normalised)."""
+    seen: set[str] = set()
+    duplicated: list[str] = []
+    for head in headers:
+        key = norm_header(head) or head
+        if key in seen and head not in duplicated:
+            duplicated.append(head)
+        seen.add(key)
+    return duplicated
+
+
+def _warn_duplicate_target(result: PreviewResult, display: list[str]) -> None:
+    duplicated = _duplicate_headers(display)
+    if duplicated:
+        result.issues.warning(
+            f"目标表头重复：{'、'.join(duplicated)}。"
+            "按表头名映射时只会写入第一列，请改用列字母或先修改表头。")
 
 
 def _string_rows(rows: list[list[object]]) -> list[list[str]]:
@@ -101,7 +123,8 @@ def _trim(result: PreviewResult) -> PreviewResult:
 # Feature 1: image / PDF OCR
 # ---------------------------------------------------------------------------
 
-def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> PreviewResult:
+def build_image_preview(request, ocr_engine: OcrEngine | None = None,
+                        should_stop=None) -> PreviewResult:
     result = PreviewResult(title="图片识别填表 · 预览")
     result.issues.extend(validate_image_request(request))
     if not result.issues.ok:
@@ -113,6 +136,7 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
     except AppError as exc:
         result.issues.error(str(exc))
         return result
+    _warn_duplicate_target(result, display)
 
     if request.mode == "fields" and request.column_plan:
         result.issues.extend(validate_field_plan(request.column_plan, header_map))
@@ -141,6 +165,7 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
             _, anchor_col = split_anchor((request.anchor or "A1").strip())
             offset = anchor_col - 1
         for path in paths:
+            raise_if_cancelled(should_stop)
             name = os.path.basename(path)
             if request.mode == "fields":
                 ocr_result = engine.recognize(path)
@@ -164,6 +189,8 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
                     result.rows.append([clean_text(v) for v in values])
                 result.details.append(f"{name}：识别 {len(matrix)} 行")
             cursor += 1
+    except CancelledError:
+        raise
     except AppError as exc:
         result.issues.error(str(exc))
     finally:
@@ -187,7 +214,7 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None) -> Preview
 # Feature 2: text
 # ---------------------------------------------------------------------------
 
-def build_text_preview(request) -> PreviewResult:
+def build_text_preview(request, should_stop=None) -> PreviewResult:
     result = PreviewResult(title="文字填表 · 预览")
     try:
         records = text_to_records(request)
@@ -201,6 +228,7 @@ def build_text_preview(request) -> PreviewResult:
     except AppError as exc:
         result.issues.error(str(exc))
         return result
+    _warn_duplicate_target(result, display)
 
     result.issues.extend(validate_text_request(request, records, header_map))
     if not result.ok:
@@ -211,6 +239,8 @@ def build_text_preview(request) -> PreviewResult:
     # Resolve the plan once instead of once per row.
     build_row = row_writer_from_plan(plan, header_map, width)
     for record in records:
+        if total % 200 == 0:
+            raise_if_cancelled(should_stop)
         try:
             row = build_row(record)
         except AppError as exc:
@@ -235,16 +265,21 @@ def build_text_preview(request) -> PreviewResult:
 # Feature 3: cross-file
 # ---------------------------------------------------------------------------
 
-def build_cross_preview(request) -> PreviewResult:
+def build_cross_preview(request, should_stop=None) -> PreviewResult:
     result = PreviewResult(title="跨文件填表 · 预览")
     try:
         sources = merge_sources(request.source_paths, request.source_sheet,
-                                 max(1, request.source_header_row))
+                                 max(1, request.source_header_row),
+                                 should_stop=should_stop)
+    except CancelledError:
+        raise
     except AppError as exc:
         result.issues.error(str(exc))
         return result
 
     records = sources.as_records()
+    for message in sources.warnings:
+        result.issues.warning(message)
     result.issues.extend(validate_cross_request(request, sources.headers, records))
     result.headers = list(sources.headers)
     # Only materialise the rows the dialog can show.

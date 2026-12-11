@@ -312,4 +312,10 @@ def validate_cross_request(request, source_headers: list[str],
             os.makedirs(request.output_dir, exist_ok=True)
         except OSError as exc:
             result.error(f"无法创建输出目录：{exc}")
+        else:
+            if not writable_directory(request.output_dir):
+                result.error(
+                    f"输出目录不可写：{request.output_dir}\n"
+                    "该目录可能被“受控文件夹访问”或安全软件保护，"
+                    "请换到文档目录或关闭保护后重试。")
     return result

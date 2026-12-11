@@ -55,7 +55,7 @@ def check_environment() -> int:
         print(f"OCR 引擎：{', '.join(ocr) if ocr else '无（请安装 rapidocr-onnxruntime）'}")
     except Exception as exc:  # noqa: BLE001
         print(f"OCR 引擎：无法加载（{exc.__class__.__name__}: {exc}）")
-    for module in ("openpyxl", "docx", "pptx", "cv2", "PIL", "pandas", "win32com"):
+    for module in ("openpyxl", "docx", "pptx", "cv2", "PIL", "win32com"):
         try:
             __import__(module)
             print(f"  · {module}: OK")

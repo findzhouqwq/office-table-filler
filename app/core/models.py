@@ -166,6 +166,16 @@ class FillReport:
 # Target references (cross-file fill)
 # ---------------------------------------------------------------------------
 
+def _as_int(value: Any, default: int) -> int:
+    """Parse an int from JSON/template input without raising on blanks."""
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"无效的整数：{value!r}") from None
+
+
 @dataclass
 class TargetRef:
     """A single write destination.
@@ -230,11 +240,11 @@ class TargetRef:
             file=str(data.get("file", "")),
             sheet=str(data.get("sheet", "")),
             cell=str(data.get("cell", "")),
-            table=int(data.get("table", -1) or -1),
-            row=int(data.get("row", -1) if data.get("row") is not None else -1),
-            col=int(data.get("col", -1) if data.get("col") is not None else -1),
-            slide=int(data.get("slide", -1) if data.get("slide") is not None else -1),
-            row_start=int(data.get("row_start", 0) or 0),
+            table=_as_int(data.get("table"), -1),
+            row=_as_int(data.get("row"), -1),
+            col=_as_int(data.get("col"), -1),
+            slide=_as_int(data.get("slide"), -1),
+            row_start=_as_int(data.get("row_start"), 0),
             placeholder=str(data.get("placeholder", "")),
             label=str(data.get("label", "")),
         )

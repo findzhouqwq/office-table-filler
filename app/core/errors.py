@@ -30,3 +30,11 @@ class EngineError(AppError):
 
 class OcrError(AppError):
     """An OCR engine is missing or failed on an image."""
+
+
+class CancelledError(AppError):
+    """The user cancelled a running task.
+
+    Kept separate from :class:`FillError` so the GUI can report a cancellation
+    instead of a failure (a cancelled job did not necessarily go wrong).
+    """

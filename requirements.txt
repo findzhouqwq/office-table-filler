@@ -4,14 +4,11 @@ shiboken6>=6.6,<7
 
 # ---- Office document handling (works with Microsoft Office, WPS, OnlyOffice files) ----
 openpyxl>=3.1
-XlsxWriter>=3.1
 python-docx>=1.1
 python-pptx>=1.0
-et-xmlfile>=2.0
 PyMuPDF>=1.24
 
 # ---- Data / parsing ----
-pandas>=2.0
 numpy>=1.26
 Pillow>=10.0
 
@@ -21,5 +18,4 @@ rapidocr-onnxruntime>=1.4.0
 pytesseract>=0.3.10
 
 # ---- Windows COM (optional, enables live fill in installed Office/WPS) ----
-pywin32>=306
-comtypes>=1.2
+pywin32>=306; sys_platform == "win32"

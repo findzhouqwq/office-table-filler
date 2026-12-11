@@ -95,7 +95,7 @@ Linux / CI（无显示器）下：
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-当前基线 **134 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
+当前基线 **169 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
 
 ## 3. 架构
 
@@ -158,12 +158,16 @@ office-table-filler/
    Office、WPS、OnlyOffice 都用同一套 `.xlsx/.docx/.pptx` 格式，所以**三家通吃**，
    不需要 Office 在运行。
 
-2. **COM 引擎（可选，自动检测）**
-   检测到已安装 Microsoft Excel 或 WPS 表格时，通过 Windows COM 驱动真实程序。
-   适合保留图表/公式/复杂格式，或需要“开着 Excel 实时刷新”的场景。
-   优先 COM，失败回退直接读写。
+2. **COM 引擎（可选，核心层）**
+   检测到已安装 Microsoft Excel 或 WPS 表格时，可通过 Windows COM 驱动真实程序。
+   打开工作簿前会设置 `AutomationSecurity = ForceDisable`（3）强制禁用宏，
+   再调用 `Workbooks.Open`；`DisplayAlerts = False` 不能替代这一步。
+   **当前 GUI 的三种填表流程统一使用直接读写引擎**（`OpenpyxlEngine`），
+   不会自动启动 Office / WPS；需要保留图表等复杂对象时请在 Office 中复核结果。
+   非 Windows 上不得 import 崩溃：`pywin32` / `pythoncom` 只在方法内部延迟导入。
 
-> 建议默认用直接读写；只有文件含图表/透视表或要实时刷新时才依赖 COM。
+> 建议默认用直接读写引擎；如后续要让 GUI 自动启用 COM，需要先在
+> `get_spreadsheet_engine()` 与各填表请求里显式串起来，并补 Windows 集成测试。
 
 ### 3.2 关键设计约定
 
@@ -187,6 +191,18 @@ office-table-filler/
 - **批量语义**：
   - `batch_by_row=True`：每个源记录生成一份目标文件（`template_001.docx` 等）。
   - `batch_by_row=False`：所有记录写进同一个文件。
+  - 输出重名（不同目录下同名目标）或目标目录已有同名文件时，会自动追加 `-2`、`-3`
+    后缀并在报告里提示，绝不静默覆盖；`overwrite=True` 只允许覆盖“本次运行之前
+    已存在”的文件，不会让同一次运行的输出互相覆盖。
+
+- **重复表头**：`TableData.as_records()` 会把重复表头转成 `姓名`、`姓名_2`… 的
+  唯一键，保留所有列的数据；按表头名映射时默认使用第一列，并在预览/报告里给出提示。
+  目标表头的 `header_map()` 采用“首次出现优先”，与 COM 引擎及字段归一化保持一致。
+
+- **后台任务**：`app/ui/common.py` 的 `Worker` 支持协作式取消（`should_stop`）。
+  窗口关闭时 `on_before_close()` 请求取消并等待线程真正结束；若超时仍未结束，
+  返回 `False` 阻止关闭，而不是销毁运行中的 `QThread`（会直接终止进程）。
+  `QThread.terminate()` 禁止使用。
 
 - **安全输出**：所有写文件走 `safeio.save_with_backup()`——先写临时文件再原子替换，
   覆盖已有文件前生成 `文件名.bak-时间戳`；失败不会留下半成品。
@@ -199,7 +215,8 @@ office-table-filler/
   2. `save_with_backup()` 在备份失败时**不抛错**，只把提示追加到 `warnings`，
      保存继续执行；
   3. `atomic_write()` 先用 `probe_cache()` 探测目录可写性，不可写时改在系统临时
-     目录构建文件，再用 `shutil.copyfileobj` 覆盖目标；
+     目录构建文件，再复制覆盖目标；复制前会把原文件复制到系统临时目录作为恢复副本，
+     复制失败时自动还原，无法创建恢复副本时**直接失败、不碰原文件**；
   4. `_write_probe()` **必须用内建 `open()`**，不要用 `tempfile.mkstemp()`——
      在被拦截的目录上 `mkstemp` 会无限挂起而不是抛异常（实测）；
   5. `validation.validate_output()` 复用同一个探测，在流程开始前就把不可写目录
@@ -293,14 +310,14 @@ git push origin main
 
 ```powershell
 # 1. 提交要发布的代码（发布包来自 HEAD）
-git add . && git commit -m "release: v1.4.6" && git push origin main
+git add . && git commit -m "release: v1.4.7" && git push origin main
 
-# 2. 用私钥生成 app-1.4.6.zip + manifest-1.4.6.json + manifest-1.4.6.sig
+# 2. 用私钥生成 app-1.4.7.zip + manifest-1.4.7.json + manifest-1.4.7.sig
 $env:TABLEFILLER_SIGNING_KEY = 'D:\keys\tablefiller-signing.xml'
-pwsh -File installer\sign-release.ps1 -Version 1.4.6
+pwsh -File installer\sign-release.ps1 -Version 1.4.7
 
 # 3. 上传为 Release 资产（安装程序优先 releases/latest/download，失败回退到 v<版本> tag）
-gh release create v1.4.6 dist\app-1.4.6.zip dist\manifest-1.4.6.json dist\manifest-1.4.6.sig --title "v1.4.6" --notes "发布说明"
+gh release create v1.4.7 dist\app-1.4.7.zip dist\manifest-1.4.7.json dist\manifest-1.4.7.sig --title "v1.4.7" --notes "发布说明"
 ```
 
 资产名带版本号，避免 CDN / 镜像缓存把旧清单混进新版本；安装程序按自身版本号取对应文件，

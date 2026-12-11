@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QSpinBox,
@@ -16,7 +16,8 @@ from ..core.mapping import auto_map_headers
 from ..core.models import FieldMapping
 from ..core.preview import build_text_preview
 from ..core.utils import clean_text
-from .common import pick_files, save_file, show_error, Worker, format_report
+from .common import (format_report, pick_files, running_workers, save_file,
+                     show_error, start_worker, stop_workers, Worker)
 from .mapping_widgets import PlanTable
 from .preview_dialog import show_preview
 from .template_bar import TemplateBar
@@ -34,6 +35,12 @@ class TextTab(QWidget):
         self.records: list[dict] = []
         self.headers: list[str] = []
         self.worker: Worker | None = None
+        self._workers: list[Worker] = []
+        self._load_seq = 0
+        self._preview_rows: list[list[object]] = []
+        self._warnings: list[str] = []
+        self._pending_run = False
+        self._pending_reload = False
         self._build()
 
     def _build(self) -> None:
@@ -188,10 +195,13 @@ class TextTab(QWidget):
     def _load_target(self, path: str) -> None:
         from ..core.spreadsheet import open_for_reading
         eng = None
+        # Clear first so a failed load cannot leave a sheet name from another
+        # workbook selected in the combo.
+        self.sheet_combo.clear()
+        self.target_header_edit.clear()
         try:
             eng = open_for_reading(path)
             names = eng.sheets()
-            self.sheet_combo.clear()
             self.sheet_combo.addItems(names)
             sheet = self.sheet_combo.currentText()
             _, max_col = eng.dims(sheet)
@@ -232,22 +242,54 @@ class TextTab(QWidget):
 
     def _load_sources(self) -> None:
         paths = self._sources()
+        self._load_seq += 1
+        sequence = self._load_seq
         self.headers = []
         self.records = []
-        try:
-            if paths:
-                table = merge_sources(paths, "", 1)
-                self.headers = table.headers
-                self.records = table.as_records()
-        except Exception as exc:
+        self._preview_rows = []
+        self._warnings = []
+        if not paths:
             self._render_preview()
-            self.status_label.setText("读取来源失败，请检查文件后重新导入。")
-            show_error(self, "读取来源失败", str(exc))
+            self.status_label.setText("未导入文件，可以粘贴文本填表。")
             return
-        self.status_label.setText(
-            f"已载入 {len(paths)} 个文件，共 {len(self.records)} 行 / {len(self.headers)} 列。"
-            if paths else "未导入文件，可以粘贴文本填表。")
+        # Reading many / large source files used to block the UI thread for the
+        # whole import.  It now runs in the shared Worker and the result is
+        # dropped if another import superseded it meanwhile.
+        self.status_label.setText(f"正在读取 {len(paths)} 个来源文件…")
+        worker = start_worker(
+            self,
+            lambda progress=None, should_stop=lambda: False: merge_sources(
+                paths, "", 1, should_stop=should_stop),
+            on_done=lambda table: self._on_sources_loaded(sequence, table, len(paths)),
+            on_fail=lambda message: self._on_sources_failed(sequence, message),
+            on_cancelled=lambda: None,
+        )
+        if worker is None:
+            # Another task is running; reload once it finishes so newly added
+            # files are never silently left out of the record set.
+            self._pending_reload = True
+            self.status_label.setText("正在处理上一个任务，完成后自动载入来源…")
+
+    def _on_sources_loaded(self, sequence: int, table, count: int) -> None:
+        if sequence != self._load_seq:
+            return
+        self.headers = table.headers
+        self.records = table.as_records()
+        self._preview_rows = [list(row) for row in table.rows[:200]]
+        self._warnings = list(table.warnings)
+        status = (f"已载入 {count} 个文件，共 {len(self.records)} 行 / "
+                  f"{len(self.headers)} 列。")
+        if self._warnings:
+            status += " 注意：" + self._warnings[0]
+        self.status_label.setText(status)
         self._render_preview()
+
+    def _on_sources_failed(self, sequence: int, message: str) -> None:
+        if sequence != self._load_seq:
+            return
+        self._render_preview()
+        self.status_label.setText("读取来源失败，请检查文件后重新导入。")
+        show_error(self, "读取来源失败", message)
 
     def _render_preview(self) -> None:
         self.preview_table.clear()
@@ -255,16 +297,18 @@ class TextTab(QWidget):
             self.preview_table.setRowCount(0)
             self.preview_table.setColumnCount(0)
             return
-        self.preview_table.setRowCount(min(len(self.records), 200))
+        rows = self._preview_rows[:200]
+        self.preview_table.setRowCount(len(rows))
         self.preview_table.setColumnCount(len(self.headers))
         self.preview_table.horizontalHeader().setVisible(True)
         self.preview_table.setHorizontalHeaderLabels(self.headers)
         self.preview_table.setUpdatesEnabled(False)
         try:
-            for r, record in enumerate(self.records[:200]):
-                for c, head in enumerate(self.headers):
+            for r, row in enumerate(rows):
+                for c, _head in enumerate(self.headers):
+                    value = row[c] if c < len(row) else ""
                     self.preview_table.setItem(
-                        r, c, QTableWidgetItem(str(record.get(head, ""))))
+                        r, c, QTableWidgetItem(str(value)))
         finally:
             self.preview_table.setUpdatesEnabled(True)
 
@@ -300,6 +344,9 @@ class TextTab(QWidget):
         self.validate_btn.setEnabled(not busy)
 
     def _run(self) -> None:
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
         request = self._build_request()
         if not request.target_path:
             show_error(self, "缺少目标", "请选择目标表格。")
@@ -309,13 +356,20 @@ class TextTab(QWidget):
             return
         self._set_busy(True)
         self.status_label.setText("正在填表…")
-        self.worker = Worker(lambda: fill_from_text(request), parent=self)
-        self.worker.finished_ok.connect(self._on_done)
-        self.worker.failed.connect(self._on_fail)
-        self.worker.finished.connect(lambda: self._set_busy(False))
-        self.worker.start()
+        worker = start_worker(
+            self,
+            lambda progress=None, should_stop=lambda: False: fill_from_text(
+                request, should_stop=should_stop),
+            on_done=self._on_done, on_fail=self._on_fail,
+            on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
+        if worker is None:
+            self._set_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
 
     def _preview_run(self) -> None:
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
         request = self._build_request()
         if not request.target_path:
             show_error(self, "缺少目标", "请选择目标表格。")
@@ -323,23 +377,30 @@ class TextTab(QWidget):
         if not request.records and not request.text.strip():
             show_error(self, "缺少数据", "请添加来源文件或粘贴文本。")
             return
-        # Building the preview reads the target and every record on the UI
-        # thread; without the wait cursor a large source looks like a freeze.
-        self.setCursor(Qt.WaitCursor)
+        # Building the preview reads the target and every record; it runs in the
+        # background so a large source no longer freezes the window.
         self._set_busy(True)
-        try:
-            result = build_text_preview(request)
-        except Exception as exc:  # noqa: BLE001 - preview must not crash the UI
-            show_error(self, "预览失败", str(exc))
-            return
-        finally:
-            self.unsetCursor()
+        self.status_label.setText("正在生成预览…")
+        worker = start_worker(
+            self,
+            lambda progress=None, should_stop=lambda: False: build_text_preview(
+                request, should_stop=should_stop),
+            on_done=self._on_preview_result, on_fail=self._on_preview_failed,
+            on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
+        if worker is None:
             self._set_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+
+    def _on_preview_result(self, result) -> None:
         self.status_label.setText(
             f"预览完成：{result.total_rows} 行，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
-            self._run()
+            self._pending_run = True
+
+    def _on_preview_failed(self, message: str) -> None:
+        self.status_label.setText("预览失败。")
+        show_error(self, "预览失败", message)
 
     def _on_done(self, report) -> None:
         self.status_label.setText(f"完成：写入 {report.written} 处。")
@@ -349,6 +410,19 @@ class TextTab(QWidget):
     def _on_fail(self, message: str) -> None:
         self.status_label.setText("失败。")
         show_error(self, "填表失败", message)
+
+    def _on_cancelled(self) -> None:
+        self.status_label.setText("已取消。")
+
+    def _on_worker_finished(self) -> None:
+        self._set_busy(False)
+        if self._pending_reload:
+            self._pending_reload = False
+            QTimer.singleShot(0, self._load_sources)
+            return
+        if self._pending_run:
+            self._pending_run = False
+            QTimer.singleShot(0, self._run)
 
     # -- templates ---------------------------------------------------------
     def _template_data(self) -> dict:
@@ -408,6 +482,4 @@ class TextTab(QWidget):
         self.status_label.setText(f"已应用模板：{name}")
 
     def on_before_close(self) -> bool:
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.wait(3000)
-        return True
+        return stop_workers(self)

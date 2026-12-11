@@ -6,6 +6,7 @@ Everything here is read-only; writing is handled by the engines.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import re
@@ -15,7 +16,8 @@ from . import pdf_io
 from .errors import DataError
 from .mapping import parse_labeled_lines
 from .spreadsheet import get_spreadsheet_engine, open_for_reading
-from .utils import clean_text, detect_delimiter, read_text_file, split_lines
+from .utils import (clean_text, detect_delimiter, norm_header, read_text_file,
+                    split_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -27,13 +29,60 @@ class TableData:
     headers: list[str] = field(default_factory=list)
     rows: list[list[object]] = field(default_factory=list)
     source: str = ""
+    # Non-fatal problems found while loading (e.g. duplicate headers).
+    warnings: list[str] = field(default_factory=list)
+
+    def duplicate_headers(self) -> list[str]:
+        """Return header names that appear more than once (normalised).
+
+        ``姓名 | 部门 | 姓名`` is a valid spreadsheet but not a valid dict:
+        converting it by name would silently drop one of the columns.
+        """
+        seen: set[str] = set()
+        duplicated: list[str] = []
+        for head in self.headers:
+            text = str(head).strip()
+            key = norm_header(text) or text
+            if key in seen and text not in duplicated:
+                duplicated.append(text)
+            seen.add(key)
+        return duplicated
+
+    def record_keys(self) -> list[str]:
+        """Stable, unique keys for :meth:`as_records` — one per column.
+
+        The first ``姓名`` keeps its name, later duplicates become ``姓名_2``,
+        ``姓名_3``… so every column survives the conversion while existing
+        mappings (which reference ``姓名``) keep working against the first one.
+        """
+        keys: list[str] = []
+        used: set[str] = set()
+        for index, head in enumerate(self.headers, start=1):
+            base = str(head).strip() or f"列{index}"
+            key = base
+            suffix = 2
+            while key in used:
+                key = f"{base}_{suffix}"
+                suffix += 1
+            used.add(key)
+            keys.append(key)
+        return keys
 
     def as_records(self) -> list[dict]:
+        keys = self.record_keys()
+        duplicated = self.duplicate_headers()
+        if duplicated:
+            message = (
+                f"表头重复：{'、'.join(duplicated)}。"
+                "所有列的数据都会保留，重复列按“名称_2”区分；"
+                "按表头名映射时默认使用第一列。")
+            if message not in self.warnings:
+                self.warnings.append(message)
         records: list[dict] = []
         for row in self.rows:
             record = {}
-            for i, head in enumerate(self.headers):
-                record[head] = row[i] if i < len(row) else ""
+            for i, key in enumerate(keys):
+                record[key] = row[i] if i < len(row) else ""
             records.append(record)
         return records
 
@@ -51,9 +100,9 @@ def load_delimited(path: str, encoding: str | None = None, delimiter: str | None
     if not text.strip():
         raise DataError(f"文件为空：{path}")
     delim = delimiter or detect_delimiter(text)
-    lines = text.splitlines()
-    # parse with csv so quoted fields survive
-    rows = list(csv.reader(lines, delimiter=delim))
+    # Hand the whole text to csv.reader: splitting on newlines first would cut
+    # quoted cells that legitimately contain line breaks in two.
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if not rows:
         raise DataError(f"文件没有可用的数据行：{path}")
@@ -72,6 +121,8 @@ def load_json_table(path: str) -> TableData:
             data = json.load(fh)
     except json.JSONDecodeError as exc:
         raise DataError(f"JSON 解析失败：{exc}") from exc
+    except OSError as exc:
+        raise DataError(f"无法读取 JSON 文件：{exc}") from exc
     if isinstance(data, dict):
         # {"headers": [...], "rows": [[...]]} or {"name": "value", ...}
         if "rows" in data:

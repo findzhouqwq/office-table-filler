@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import traceback
 
-from PySide6.QtCore import QSettings, QThread, Signal
+from PySide6.QtCore import QSettings, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QFileDialog, QMessageBox, QWidget,
                                QApplication)
+
+from ..core.errors import CancelledError
 
 
 def app_settings() -> QSettings:
@@ -82,37 +86,151 @@ def confirm(parent: QWidget, title: str, message: str) -> bool:
 
 
 class Worker(QThread):
-    """Run a callable off the UI thread and stream its results back."""
+    """Run a callable off the UI thread and stream its results back.
+
+    Long jobs accept an optional ``should_stop`` callable.  When the user closes
+    the window the tab calls :meth:`request_cancel`; the filler checks the flag
+    between items and unwinds *before* saving, so a cancelled job never writes a
+    half-finished workbook.  ``QThread.terminate()`` is never used: killing a
+    thread while openpyxl/COM holds a file would corrupt it.
+    """
 
     finished_ok = Signal(object)
     failed = Signal(str)
     progress = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, func, *args, parent: QWidget | None = None):
         super().__init__(parent)
         self._func = func
         self._args = args
-        self._progress = None
+        self._cancel = threading.Event()
+        self._progress = False
+        self._accepts_stop = False
         try:
             import inspect
 
             params = inspect.signature(func).parameters
-            self._progress = "progress" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            self._progress = "progress" in params or accepts_kwargs
+            self._accepts_stop = "should_stop" in params or accepts_kwargs
         except (TypeError, ValueError):
-            self._progress = False
+            pass
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
 
     def run(self) -> None:  # noqa: D401
+        kwargs = {}
+        if self._progress:
+            kwargs["progress"] = self.progress.emit
+        if self._accepts_stop:
+            kwargs["should_stop"] = self._cancel.is_set
         try:
-            if self._progress:
-                result = self._func(*self._args, progress=self.progress.emit)
-            else:
-                result = self._func(*self._args)
+            result = self._func(*self._args, **kwargs)
+        except CancelledError:
+            self.cancelled.emit()
+            return
         except Exception as exc:  # noqa: BLE001 - surface to the UI
             self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
             return
         self.finished_ok.emit(result)
+
+
+def _workers_of(owner) -> list[Worker]:
+    workers = getattr(owner, "_workers", None)
+    if workers is None:
+        workers = []
+        owner._workers = workers
+    return workers
+
+
+def _is_running(worker: Worker) -> bool:
+    try:
+        return worker.isRunning()
+    except RuntimeError:  # the C++ object was already destroyed
+        return False
+
+
+def running_workers(owner) -> list[Worker]:
+    """Return the owner's live workers (including a legacy ``worker`` attr)."""
+    workers = list(_workers_of(owner))
+    current = getattr(owner, "worker", None)
+    if current is not None and current not in workers:
+        workers.append(current)
+    return [worker for worker in workers if _is_running(worker)]
+
+
+def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
+                 on_finished=None) -> Worker | None:
+    """Start *func* in a tracked worker, or return ``None`` when one is busy.
+
+    Serialising tasks per tab is what stops a double click from launching two
+    OCR runs that both write to the same workbook.
+    """
+    if running_workers(owner):
+        return None
+    worker = Worker(func)
+    workers = _workers_of(owner)
+    workers.append(worker)
+
+    def _cleanup() -> None:
+        # ``finished`` is emitted just before the OS thread fully exits, so
+        # dropping the last reference here could destroy a still-running
+        # QThread (which aborts the process).  Re-check on the next event-loop
+        # turn, when the thread is really gone.
+        if _is_running(worker):
+            QTimer.singleShot(0, _cleanup)
+            return
+        if worker in workers:
+            workers.remove(worker)
+        if getattr(owner, "worker", None) is worker:
+            owner.worker = None
+        # Let Qt delete the thread object through its event loop instead of
+        # dropping the last Python reference (which warns about a shared
+        # QObject being deleted directly).
+        worker.deleteLater()
+
+    worker.finished.connect(_cleanup)
+    if on_done is not None:
+        worker.finished_ok.connect(on_done)
+    if on_fail is not None:
+        worker.failed.connect(on_fail)
+    if on_cancelled is not None:
+        worker.cancelled.connect(on_cancelled)
+    if on_finished is not None:
+        worker.finished.connect(on_finished)
+    owner.worker = worker
+    worker.start()
+    return worker
+
+
+def stop_workers(owner, timeout_ms: int = 5000) -> bool:
+    """Cancel and wait for the owner's workers.
+
+    Returns ``False`` when a worker is still running after the timeout; the
+    caller must then keep the window open.  Destroying a running ``QThread``
+    aborts the process, so refusing to close is the only safe option.
+    """
+    workers = running_workers(owner)
+    if not workers:
+        return True
+    for worker in workers:
+        worker.request_cancel()
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+    for worker in workers:
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        try:
+            if not worker.wait(remaining):
+                return False
+        except RuntimeError:
+            continue
+    return not running_workers(owner)
 
 
 def format_report(report) -> str:

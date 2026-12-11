@@ -40,25 +40,47 @@ def probe_cache(directory: str) -> bool:
     return _PROBE_CACHE[key]
 
 
+def _remove_quietly(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
 def _timestamp() -> str:
     return _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-def _backup_candidates(directory: str, stem: str, ext: str, stamp: str) -> str:
-    candidate = os.path.join(directory, f"{stem}.bak-{stamp}{ext}")
-    counter = 1
-    while os.path.exists(candidate):
-        candidate = os.path.join(directory, f"{stem}.bak-{stamp}-{counter}{ext}")
-        counter += 1
-    return candidate
-
-
 def _copy_to_backup(src: str, directory: str, stem: str, ext: str,
                     stamp: str) -> str:
+    """Copy *src* to a new ``.bak-*`` file, never overwriting an old backup.
+
+    The name is reserved with ``O_EXCL`` before copying: two saves in the same
+    second (or another TableFiller window) could otherwise both pick the same
+    candidate name and silently destroy the first backup.
+    """
     os.makedirs(directory, exist_ok=True)
-    candidate = _backup_candidates(directory, stem, ext, stamp)
-    shutil.copy2(src, candidate)
-    return candidate
+    counter = 0
+    while True:
+        name = (f"{stem}.bak-{stamp}{ext}" if counter == 0
+                else f"{stem}.bak-{stamp}-{counter}{ext}")
+        candidate = os.path.join(directory, name)
+        counter += 1
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            if counter > 999:
+                raise
+            continue
+        os.close(fd)
+        try:
+            shutil.copy2(src, candidate)
+        except BaseException:
+            # Do not leave a zero-byte "backup" behind that looks valid.
+            _remove_quietly(candidate)
+            raise
+        return candidate
 
 
 def backup_file(path: str, backup_dir: str = "") -> str:
@@ -173,6 +195,90 @@ def _clear_readonly(path: str) -> bool:
         return False
 
 
+def _fsync_path(path: str) -> None:
+    """Flush a finished file to disk before it is renamed into place.
+
+    ``os.replace`` is atomic with respect to *visibility*, but without a flush
+    a power cut right after the rename can leave the new name pointing at a
+    file whose contents never reached the media.  ``fsync`` is best-effort on
+    filesystems that reject it (some network shares), so a failure is ignored.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _fsync_directory(directory: str) -> None:
+    """Persist the rename itself on POSIX; a no-op on Windows."""
+    if not directory or os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _preserve_mode(source: str, destination: str) -> None:
+    """Give *destination* the permission bits of an existing *source*.
+
+    ``mkstemp`` creates a 0600 file, so replacing a 0644 workbook would quietly
+    change who can read it.  Windows permissions are ACL-based and unaffected,
+    so this is skipped there.
+    """
+    if os.name == "nt" or not os.path.isfile(source):
+        return
+    try:
+        os.chmod(destination, stat.S_IMODE(os.stat(source).st_mode))
+    except OSError:
+        pass
+
+
+def _copy_over(src: str, target: str) -> None:
+    """Overwrite *target* with *src*, flushing the result.
+
+    Only used by the controlled-folder fallback where a rename into the target
+    folder is impossible.  The caller is responsible for keeping a recovery
+    copy of the original.
+    """
+    with open(src, "rb") as src_fh:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        with os.fdopen(fd, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+
+
+def _make_recovery_copy(target: str, suffix: str) -> str:
+    """Copy *target* to the system temp folder before an in-place overwrite."""
+    fd, path = tempfile.mkstemp(prefix=".tablefiller-recovery-", suffix=suffix)
+    os.close(fd)
+    try:
+        shutil.copy2(target, path)
+    except BaseException:
+        _remove_quietly(path)
+        raise
+    return path
+
+
 def replace_with_retry(tmp: str, target: str) -> None:
     """Move *tmp* onto *target*, retrying short-lived Windows locks.
 
@@ -205,7 +311,10 @@ def atomic_write(target: str, writer: Callable[[str], None]) -> str:
     The temp file is normally created next to *target* so ``os.replace`` stays
     atomic.  When that folder denies new files (Controlled Folder Access,
     read-only location), the temp file is built in the system temp folder and
-    copied over, so the write still succeeds instead of aborting.
+    copied over.  Because that last step cannot be atomic, the original is kept
+    in a recovery copy and restored if the copy fails, so the target is never
+    left half-written.  If even the recovery copy cannot be created, the write
+    fails *before* touching the original.
     """
     target = os.path.abspath(target)
     directory = os.path.dirname(target)
@@ -216,32 +325,44 @@ def atomic_write(target: str, writer: Callable[[str], None]) -> str:
         os.close(fd)
         try:
             writer(tmp)
+            _fsync_path(tmp)
+            _preserve_mode(target, tmp)
             replace_with_retry(tmp, target)
+            _fsync_directory(directory)
         except BaseException:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            _remove_quietly(tmp)
             raise
         return target
 
     # Fall back: build elsewhere, then copy over the existing file in place.
     fd, tmp = tempfile.mkstemp(prefix=".tablefiller-", suffix=suffix)
     os.close(fd)
+    recovery = ""
+    target_existed = os.path.isfile(target)
     try:
         writer(tmp)
-        with open(tmp, "rb") as src_fh, open(target, "wb") as dst_fh:
-            shutil.copyfileobj(src_fh, dst_fh)
+        _fsync_path(tmp)
+        if target_existed:
+            recovery = _make_recovery_copy(target, suffix)
+        _copy_over(tmp, target)
     except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if recovery:
+            try:
+                _copy_over(recovery, target)
+            except OSError as restore_exc:
+                # Keep the recovery copy: it is the user's only intact data.
+                raise FillError(
+                    f"写入 {target} 失败，且无法自动恢复原文件。"
+                    f"原文件副本保存在：{recovery}") from restore_exc
+            _remove_quietly(recovery)
+        elif not target_existed:
+            # The target did not exist before this write; do not leave a
+            # half-written file behind pretending to be a result.
+            _remove_quietly(target)
+        _remove_quietly(tmp)
         raise
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
+    _remove_quietly(tmp)
+    _remove_quietly(recovery)
     return target
 
 

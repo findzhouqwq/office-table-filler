@@ -235,5 +235,47 @@ class SpreadsheetTests(unittest.TestCase):
             eng.close()
 
 
+class CellLimitTests(unittest.TestCase):
+    """Invalid cell text must fail loudly before a workbook is saved."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_limits_")
+        self.path = os.path.join(self.tmp, "book.xlsx")
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active.title = "数据"
+        workbook.active.append(["a", "b"])
+        workbook.save(self.path)
+        workbook.close()
+        self.eng = OpenpyxlEngine()
+        self.eng.open(self.path)
+
+    def tearDown(self):
+        self.eng.close()
+
+    def test_over_long_text_raises_instead_of_writing_corrupt_data(self):
+        from app.core.errors import FillError
+
+        with self.assertRaises(FillError):
+            self.eng.write_value("数据", "A2", "x" * 40000)
+
+    def test_control_characters_are_removed(self):
+        self.eng.write_value("数据", "A2", "张\x01三")
+        self.assertEqual(self.eng.cell_value("数据", "A2"), "张三")
+
+    def test_row_overflow_is_reported(self):
+        from app.core.errors import FillError
+
+        with self.assertRaises(FillError):
+            self.eng.write_rows("数据", 1048576, [["x"], ["y"]])
+
+    def test_column_overflow_is_reported(self):
+        from app.core.errors import FillError
+
+        with self.assertRaises(FillError):
+            self.eng.write_cells("数据", [(1, 16385, "x")])
+
+
 if __name__ == "__main__":
     unittest.main()

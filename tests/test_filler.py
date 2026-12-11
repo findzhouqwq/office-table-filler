@@ -356,5 +356,272 @@ class FillerTests(unittest.TestCase):
             eng.close()
 
 
+class DataSafetyTests(unittest.TestCase):
+    """Regression tests for data-loss bugs found during review."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_safety_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _csv(self, name="source.csv", text="姓名,工号\n张三,E001\n李四,E002\n"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8-sig") as fh:
+            fh.write(text)
+        return path
+
+    def _xlsx(self, path, sheet="员工表", rows=None):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = sheet
+        for row in (rows or [["姓名", "工号"]]):
+            ws.append(row)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        wb.save(path)
+        wb.close()
+        return path
+
+    def test_overwrite_text_fill_keeps_the_header_row(self):
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"),
+                            rows=[["姓名", "工号"], ["旧人", "E000"]])
+        fill_from_text(TextFillRequest(
+            records=[{"姓名": "新人", "工号": "E999"}],
+            target_path=target, output_path=target, append=False,
+        ))
+
+        wb = load_workbook(target)
+        sheet = wb.active
+        self.assertEqual([sheet["A1"].value, sheet["B1"].value], ["姓名", "工号"])
+        self.assertEqual([sheet["A2"].value, sheet["B2"].value], ["新人", "E999"])
+        wb.close()
+
+    def test_cross_fill_cancel_writes_no_output(self):
+        from app.core.errors import CancelledError
+
+        target = self._xlsx(os.path.join(self.tmp, "in", "target.xlsx"))
+        out_dir = os.path.join(self.tmp, "out")
+
+        with self.assertRaises(CancelledError):
+            fill_cross_files(CrossFillRequest(
+                source_paths=[self._csv()],
+                target_paths=[target],
+                output_dir=out_dir,
+                mappings=[MappingEntry(
+                    source="姓名", target=TargetRef(kind="xlsx_cell", cell="K1"))],
+            ), should_stop=lambda: True)
+
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "target.xlsx")))
+
+    def test_cross_fill_cancel_before_save_keeps_text_target(self):
+        from app.core.errors import CancelledError
+
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"),
+                            rows=[["姓名", "工号"], ["旧人", "E000"]])
+        before = os.path.getmtime(target)
+
+        with self.assertRaises(CancelledError):
+            fill_from_text(TextFillRequest(
+                records=[{"姓名": "新人", "工号": "E999"}],
+                target_path=target, output_path=target, append=True,
+            ), should_stop=lambda: True)
+
+        self.assertEqual(os.path.getmtime(target), before)
+        wb = load_workbook(target)
+        self.assertEqual(wb.active["A2"].value, "旧人")
+        wb.close()
+
+    def test_same_basename_targets_do_not_overwrite_each_other(self):
+        first = self._xlsx(os.path.join(self.tmp, "a", "员工.xlsx"),
+                           rows=[["姓名", "标记"], ["", "A"]])
+        second = self._xlsx(os.path.join(self.tmp, "b", "员工.xlsx"),
+                            rows=[["姓名", "标记"], ["", "B"]])
+        out_dir = os.path.join(self.tmp, "out")
+
+        report = fill_cross_files(CrossFillRequest(
+            source_paths=[self._csv()],
+            target_paths=[first, second],
+            output_dir=out_dir,
+            mappings=[MappingEntry(
+                source="姓名", target=TargetRef(kind="xlsx_cell", cell="K1"))],
+        ))
+
+        names = sorted(os.listdir(out_dir))
+        self.assertIn("员工.xlsx", names)
+        self.assertIn("员工-2.xlsx", names)
+        self.assertTrue(any("自动改名" in warning for warning in report.warnings))
+
+        markers = []
+        for name in ("员工.xlsx", "员工-2.xlsx"):
+            wb = load_workbook(os.path.join(out_dir, name))
+            markers.append(wb.active["B2"].value)
+            wb.close()
+        self.assertEqual(sorted(markers), ["A", "B"])
+
+    def test_text_fill_warns_about_duplicate_target_headers(self):
+        target = self._xlsx(os.path.join(self.tmp, "dup.xlsx"),
+                            rows=[["姓名", "姓名"], ["旧", "旧"]])
+        report = fill_from_text(TextFillRequest(
+            records=[{"姓名": "张三"}], target_path=target,
+            output_path=target, append=True))
+
+        self.assertTrue(any("表头重复" in warning for warning in report.warnings))
+
+    def test_cross_fill_error_names_the_failing_file(self):
+        import docx
+        from app.core.errors import FillError
+
+        target = os.path.join(self.tmp, "模板.docx")
+        docx.Document().save(target)
+
+        with self.assertRaises(FillError) as caught:
+            fill_cross_files(CrossFillRequest(
+                source_paths=[self._csv()], target_paths=[target],
+                output_dir=os.path.join(self.tmp, "out_bad"),
+                batch_by_row=False,
+                mappings=[MappingEntry(source="姓名", target=TargetRef(
+                    kind="docx_table_cell", table=5, row=0, col=0))],
+            ))
+        self.assertIn("模板.docx", str(caught.exception))
+
+    def test_source_column_named_rows_is_not_overwritten(self):
+        target = self._xlsx(os.path.join(self.tmp, "in", "target.xlsx"))
+        source = self._csv("rows.csv", text="_rows,姓名\n原值,张三\n")
+        out_dir = os.path.join(self.tmp, "out")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[target], output_dir=out_dir,
+            mappings=[MappingEntry(
+                source="_rows", target=TargetRef(kind="xlsx_cell", cell="K1")),
+                MappingEntry(
+                    source="姓名", target=TargetRef(kind="xlsx_rows", cell="D1"))],
+        ))
+
+        wb = load_workbook(os.path.join(out_dir, "target.xlsx"))
+        self.assertEqual(wb.active["K1"].value, "原值")
+        wb.close()
+
+    def test_existing_output_is_protected(self):
+        target = self._xlsx(os.path.join(self.tmp, "in", "target.xlsx"))
+        out_dir = os.path.join(self.tmp, "out")
+        os.makedirs(out_dir)
+        existing = os.path.join(out_dir, "target.xlsx")
+        with open(existing, "w", encoding="utf-8") as fh:
+            fh.write("用户已有文件")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[self._csv()],
+            target_paths=[target],
+            output_dir=out_dir,
+            mappings=[MappingEntry(
+                source="姓名", target=TargetRef(kind="xlsx_cell", cell="K1"))],
+        ))
+
+        with open(existing, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "用户已有文件")
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "target-2.xlsx")))
+
+
+class WordPlaceholderFormatTests(unittest.TestCase):
+    """Replacing a placeholder must not flatten the paragraph's formatting."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_docx_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _template(self):
+        import docx
+        from docx.shared import Pt, RGBColor
+
+        path = os.path.join(self.tmp, "template.docx")
+        document = docx.Document()
+        paragraph = document.add_paragraph()
+        bold = paragraph.add_run("姓名：")
+        bold.bold = True
+        value = paragraph.add_run("{{姓名}}")
+        value.font.size = Pt(20)
+        value.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+        tail = paragraph.add_run("，部门：技术部")
+        tail.italic = True
+
+        split = document.add_paragraph()
+        split.add_run("{{")
+        split.add_run("工")
+        split.add_run("号}}")
+
+        table = document.add_table(rows=1, cols=1)
+        table.cell(0, 0).text = "表内：{{姓名}}"
+        document.sections[0].header.paragraphs[0].text = "页眉：{{姓名}}"
+        document.save(path)
+        return path
+
+    def _fill(self, template):
+        source = os.path.join(self.tmp, "source.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名,工号\n张三,E001\n")
+        out_dir = os.path.join(self.tmp, "out")
+        report = fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=[
+                MappingEntry(source="姓名", target=TargetRef(
+                    kind="docx_placeholder", placeholder="姓名")),
+                MappingEntry(source="工号", target=TargetRef(
+                    kind="docx_placeholder", placeholder="工号")),
+            ],
+        ))
+        self.assertEqual(report.failed, 0)
+        return os.path.join(out_dir, "template.docx")
+
+    def test_formatting_outside_placeholder_is_preserved(self):
+        import docx
+
+        output = self._fill(self._template())
+        paragraph = docx.Document(output).paragraphs[0]
+
+        self.assertEqual(paragraph.text, "姓名：张三，部门：技术部")
+        self.assertTrue(paragraph.runs[0].bold)
+        self.assertTrue(paragraph.runs[-1].italic)
+        self.assertEqual(paragraph.runs[1].text, "张三")
+        self.assertGreater(paragraph.runs[1].font.size.pt, 15)
+
+    def test_tables_headers_and_split_placeholders_are_replaced(self):
+        import docx
+
+        document = docx.Document(self._fill(self._template()))
+        self.assertEqual(document.paragraphs[1].text, "E001")
+        self.assertEqual(document.tables[0].cell(0, 0).text, "表内：张三")
+        self.assertEqual(document.sections[0].header.paragraphs[0].text, "页眉：张三")
+
+
+    def test_table_cell_keeps_its_run_formatting(self):
+        import docx
+
+        path = os.path.join(self.tmp, "cell.docx")
+        document = docx.Document()
+        table = document.add_table(rows=1, cols=1)
+        run = table.cell(0, 0).paragraphs[0].add_run("占位")
+        run.bold = True
+        document.save(path)
+
+        source = os.path.join(self.tmp, "source.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名\n张三\n")
+        out_dir = os.path.join(self.tmp, "out_cell")
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[path],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=[MappingEntry(source="姓名", target=TargetRef(
+                kind="docx_table_cell", table=0, row=0, col=0))],
+        ))
+
+        output = docx.Document(os.path.join(out_dir, "cell.docx"))
+        cell = output.tables[0].cell(0, 0)
+        self.assertEqual(cell.text, "张三")
+        self.assertTrue(cell.paragraphs[0].runs[0].bold)
+
+
 if __name__ == "__main__":
     unittest.main()

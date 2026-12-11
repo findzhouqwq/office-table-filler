@@ -35,6 +35,20 @@ except Exception:  # pragma: no cover
 # Excel / WPS ET ProgIDs, best first.
 _EXCEL_PROGIDS = ("Excel.Application", "ET.Application", "ket.Application", "wps.Application")
 
+# ``MsoAutomationSecurity`` values.  ``ForceDisable`` (3) stops macros from
+# running when a workbook is opened, which is the only safe option for files
+# that come from the user's inbox / a shared folder.  ``DisplayAlerts = False``
+# does *not* disable macros; it only hides the prompt.
+_MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
+
+# FileFormat values used when SaveAs must not inherit the source format.
+_FILE_FORMATS = {
+    ".xlsx": 51,   # xlOpenXMLWorkbook
+    ".xlsm": 52,   # xlOpenXMLWorkbookMacroEnabled
+    ".xlsb": 50,   # xlExcel12
+    ".xls": 56,    # xlExcel8
+}
+
 
 def excel_progid() -> str | None:
     """Return the first registered Excel/WPS spreadsheet ProgID, or ``None``.
@@ -80,7 +94,8 @@ class SpreadsheetEngine:
     def close(self) -> None:
         raise NotImplementedError
 
-    def save(self, path: str | None = None, backup: bool = True) -> str:
+    def save(self, path: str | None = None, backup: bool = True,
+             warnings: list[str] | None = None) -> str:
         raise NotImplementedError
 
     # -- inspection --------------------------------------------------------
@@ -192,6 +207,10 @@ class SpreadsheetEngine:
 _COORD_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d{1,7})$")
 _MAX_COLUMN = 16384
 _MAX_ROW = 1048576
+# Excel rejects longer cell text and (older versions) control characters; write
+# them as-is and the workbook can be marked as corrupted.
+_MAX_CELL_TEXT = 32767
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _dimension_bounds(ws) -> tuple[int, int, int, int] | None:
@@ -223,6 +242,18 @@ def _validate_coord(coord: str) -> None:
         raise FillError(f"单元格地址超出 Excel 行范围：{coord}")
 
 
+def _clean_cell_text(value: object) -> object:
+    """Strip XML control characters and reject over-long cell text."""
+    if not isinstance(value, str):
+        return value
+    text = _ILLEGAL_XML_RE.sub("", value)
+    if len(text) > _MAX_CELL_TEXT:
+        raise FillError(
+            f"单元格内容超过 Excel 上限（{_MAX_CELL_TEXT} 字符），"
+            "请缩短数据或拆分后再填写。")
+    return text
+
+
 def _set_cell_value(cell, value: object) -> None:
     """Assign *value* without letting untrusted text become a live formula.
 
@@ -230,6 +261,7 @@ def _set_cell_value(cell, value: object) -> None:
     ``=HYPERLINK(...)``).  openpyxl treats such strings as formulas, which is a
     spreadsheet-injection risk, so force them to be plain text.
     """
+    value = _clean_cell_text(value)
     cell.value = value
     if isinstance(value, str) and value.startswith("="):
         cell.data_type = "s"
@@ -237,6 +269,7 @@ def _set_cell_value(cell, value: object) -> None:
 
 def _set_com_value(cell, value: object) -> None:
     """COM counterpart of :func:`_set_cell_value`."""
+    value = _clean_cell_text(value)
     if isinstance(value, str) and value.startswith("="):
         cell.NumberFormat = "@"
     cell.Value = value
@@ -271,12 +304,15 @@ class OpenpyxlEngine(SpreadsheetEngine):
         # ``keep_vba`` is only meaningful when the workbook is saved again, and
         # openpyxl does not accept it for a read-only (streaming) workbook.
         keep = (keep_vba or self.path.lower().endswith(".xlsm")) and not self._read_only
-        self._wb = load_workbook(
-            self.path,
-            data_only=bool(data_only),
-            read_only=self._read_only,
-            keep_vba=keep,
-        )
+        try:
+            self._wb = load_workbook(
+                self.path,
+                data_only=bool(data_only),
+                read_only=self._read_only,
+                keep_vba=keep,
+            )
+        except Exception as exc:  # noqa: BLE001 - corrupt / unsupported workbook
+            raise EngineError(f"无法打开表格文件：{exc}") from exc
         self._active = self._wb.active.title if self._wb.active else ""
 
     def close(self) -> None:
@@ -367,16 +403,13 @@ class OpenpyxlEngine(SpreadsheetEngine):
         _, max_column = self.dims(sheet)
         header_row = self.read_block(sheet, row, 1, row, max_column)
         mapping: dict[str, str] = {}
-        used: dict[str, int] = {}
         for col, value in enumerate(header_row[0] if header_row else [], start=1):
             if value is None or str(value).strip() == "":
                 continue
-            key = norm_header(value)
-            if key in used:
-                used[key] += 1
-            else:
-                used[key] = 1
-            mapping[key] = get_column_letter(col)
+            # First occurrence wins, matching ``_normalised_fields`` and the COM
+            # engine: a duplicate header is ambiguous, and silently jumping to
+            # the last column makes the written data impossible to predict.
+            mapping.setdefault(norm_header(value), get_column_letter(col))
         return mapping
 
     # -- writing -----------------------------------------------------------
@@ -399,10 +432,16 @@ class OpenpyxlEngine(SpreadsheetEngine):
         ws = self._ws(sheet)
         written = 0
         for row_offset, values in enumerate(rows):
+            values = list(values)
+            target_row = int(start_row) + row_offset
+            if not 1 <= target_row <= _MAX_ROW:
+                raise FillError(f"写入行超出 Excel 范围：第 {target_row} 行")
+            if int(start_col) < 1 or int(start_col) + len(values) - 1 > _MAX_COLUMN:
+                raise FillError(f"写入列超出 Excel 范围：起始列 {start_col}")
             for col_offset, value in enumerate(values):
                 _set_cell_value(
-                    ws.cell(row=start_row + row_offset,
-                            column=start_col + col_offset), value)
+                    ws.cell(row=target_row,
+                            column=int(start_col) + col_offset), value)
             written += 1
         return written
 
@@ -412,15 +451,22 @@ class OpenpyxlEngine(SpreadsheetEngine):
         ws = self._ws(sheet)
         written = 0
         for row, column, value in cells:
-            _set_cell_value(ws.cell(row=int(row), column=int(column)), value)
+            row, column = int(row), int(column)
+            if not (1 <= row <= _MAX_ROW and 1 <= column <= _MAX_COLUMN):
+                raise FillError(f"单元格超出 Excel 范围：第 {row} 行第 {column} 列")
+            _set_cell_value(ws.cell(row=row, column=column), value)
             written += 1
         return written
 
     def write_row(self, sheet: str, row: int, values: Sequence[object]) -> None:
         self._require_writable()
         ws = self._ws(sheet)
+        if not 1 <= int(row) <= _MAX_ROW:
+            raise FillError(f"写入行超出 Excel 范围：第 {row} 行")
+        if len(values) > _MAX_COLUMN:
+            raise FillError(f"一行数据超过 Excel 列上限（{_MAX_COLUMN} 列）")
         for offset, value in enumerate(values, start=1):
-            _set_cell_value(ws.cell(row=row, column=offset), value)
+            _set_cell_value(ws.cell(row=int(row), column=offset), value)
 
     def write_rows(self, sheet: str, start_row: int, rows: Iterable[Sequence[object]]) -> int:
         # Resolve the worksheet once: ``write_row`` would look it up again for
@@ -429,9 +475,14 @@ class OpenpyxlEngine(SpreadsheetEngine):
         ws = self._ws(sheet)
         written = 0
         for row_offset, row_values in enumerate(rows):
+            target_row = int(start_row) + row_offset
+            if not 1 <= target_row <= _MAX_ROW:
+                raise FillError(f"写入行超出 Excel 范围：第 {target_row} 行")
+            if len(row_values) > _MAX_COLUMN:
+                raise FillError(f"一行数据超过 Excel 列上限（{_MAX_COLUMN} 列）")
             for col_offset, value in enumerate(row_values, start=1):
                 _set_cell_value(
-                    ws.cell(row=start_row + row_offset, column=col_offset), value)
+                    ws.cell(row=target_row, column=col_offset), value)
             written += 1
         return written
 
@@ -481,8 +532,21 @@ class ExcelComEngine(SpreadsheetEngine):
                 self._app.DisplayAlerts = False
             except Exception:
                 pass
+            # Must be set *before* Workbooks.Open: a macro-enabled file can run
+            # Auto_Open / Workbook_Open handlers while it is being opened, so
+            # disabling them afterwards is too late.
+            try:
+                self._app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+            except Exception:
+                # WPS / older Excel builds may not expose AutomationSecurity.
+                pass
             self.path = os.path.abspath(path)
-            self._wb = self._app.Workbooks.Open(self.path)
+            try:
+                self._wb = self._app.Workbooks.Open(
+                    Filename=self.path, UpdateLinks=0, AddToMru=False)
+            except TypeError:
+                # Some WPS versions reject named arguments.
+                self._wb = self._app.Workbooks.Open(self.path)
             self._visible = False
         except Exception:
             self.close()
@@ -512,7 +576,8 @@ class ExcelComEngine(SpreadsheetEngine):
                     pass
                 self._com_initialized = False
 
-    def save(self, path: str | None = None, backup: bool = True) -> str:
+    def save(self, path: str | None = None, backup: bool = True,
+             warnings: list[str] | None = None) -> str:
         if self._wb is None:
             raise FillError("工作簿尚未打开。")
         target = os.path.abspath(path or self.path)
@@ -521,8 +586,23 @@ class ExcelComEngine(SpreadsheetEngine):
             try:
                 backup_file(target)
             except OSError as exc:
-                raise FillError(f"无法创建备份文件：{exc}") from exc
-        self._wb.SaveAs(target)
+                # Same contract as the direct engine: a failed backup is a
+                # warning, not a reason to lose the user's edit.
+                message = f"无法创建备份文件（{exc}），已跳过备份继续保存。"
+                if warnings is not None:
+                    warnings.append(message)
+        file_format = _FILE_FORMATS.get(os.path.splitext(target)[1].lower())
+        try:
+            if file_format:
+                try:
+                    self._wb.SaveAs(Filename=target, FileFormat=file_format)
+                except TypeError:
+                    # Older WPS builds reject named arguments.
+                    self._wb.SaveAs(target, file_format)
+            else:
+                self._wb.SaveAs(target)
+        except Exception as exc:
+            raise FillError(f"保存文件失败：{exc}") from exc
         self.path = target
         return target
 

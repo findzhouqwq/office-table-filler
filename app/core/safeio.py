@@ -351,6 +351,9 @@ def atomic_write(target: str, writer: Callable[[str], None]) -> str:
                 _copy_over(recovery, target)
             except OSError as restore_exc:
                 # Keep the recovery copy: it is the user's only intact data.
+                # The half-built temp file is useless now, so remove it before
+                # reporting the failure.
+                _remove_quietly(tmp)
                 raise FillError(
                     f"写入 {target} 失败，且无法自动恢复原文件。"
                     f"原文件副本保存在：{recovery}") from restore_exc

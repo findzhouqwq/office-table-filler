@@ -278,3 +278,5 @@ python -m unittest discover -s tests -v
 - 直接读写引擎会保留单元格值与样式，但复杂对象（图表、透视表）不会被保留；
   当前界面不自动切换到 COM 引擎，需要这些对象时请在 Office / WPS 中复核结果。
 - Word / PPT 的表格行追加依赖 `python-docx` / `python-pptx` 能力，复杂模板建议在目标程序中检查。
+- `.docm` / `.pptm`（宏启用文档）暂不支持，请先另存为 `.docx` / `.pptx`；
+  `.xlsm` / `.xltm` 会保留原有宏。

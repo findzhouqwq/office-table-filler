@@ -280,7 +280,7 @@ class TextTab(QWidget):
         status = (f"已载入 {count} 个文件，共 {len(self.records)} 行 / "
                   f"{len(self.headers)} 列。")
         if self._warnings:
-            status += " 注意：" + self._warnings[0]
+            status += " 注意：" + "；".join(self._warnings)
         self.status_label.setText(status)
         self._render_preview()
 

@@ -53,6 +53,10 @@ class ValidationTests(unittest.TestCase):
     def test_empty_records_is_error(self):
         self.assertFalse(validation.validate_records([]).ok)
 
+    def test_none_only_row_is_counted_as_empty(self):
+        result = validation.validate_records([{"姓名": None, "工号": "  "}])
+        self.assertTrue(any("内容为空" in issue.message for issue in result.warnings))
+
     def test_mapping_entry_checks(self):
         ok = MappingEntry(
             source="姓名",
@@ -79,6 +83,45 @@ class ValidationTests(unittest.TestCase):
         result = validation.validate_output(path, path)
         self.assertTrue(result.ok)
         self.assertTrue(result.warnings)
+
+    def test_cross_request_checks_the_default_output_folder(self):
+        from app.core.filler import CrossFillRequest
+
+        target = self._path("book.xlsx")
+        open(target, "w").close()
+        request = CrossFillRequest(
+            source_paths=[target], target_paths=[target], output_dir="")
+
+        original = validation.writable_directory
+        validation.writable_directory = lambda directory: False
+        try:
+            result = validation.validate_cross_request(request, ["姓名"], [{"姓名": "张三"}])
+        finally:
+            validation.writable_directory = original
+
+        self.assertTrue(
+            any("输出目录不可写" in issue.message for issue in result.errors),
+            result.to_text())
+
+    def test_macro_enabled_targets_are_reported_as_unsupported(self):
+        from app.core.filler import CrossFillRequest
+
+        for extension, repl in ((".docm", ".docx"), (".pptm", ".pptx")):
+            with self.subTest(extension=extension):
+                target = self._path("macro" + extension)
+                open(target, "w").close()
+                request = CrossFillRequest(
+                    source_paths=[target], target_paths=[target])
+
+                result = validation.validate_cross_request(
+                    request, ["姓名"], [{"姓名": "张三"}])
+
+                self.assertTrue(
+                    any(extension in issue.message for issue in result.errors),
+                    result.to_text())
+                self.assertTrue(
+                    any(repl in issue.message for issue in result.errors),
+                    result.to_text())
 
 
 if __name__ == "__main__":

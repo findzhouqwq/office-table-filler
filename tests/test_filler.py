@@ -125,6 +125,20 @@ class FillerTests(unittest.TestCase):
         ), ocr_engine=engine)
         self.assertEqual(report.written, 1)
 
+    def test_image_fields_skips_rows_that_map_to_nothing(self):
+        target = self._out("img_unmapped.xlsx")
+        shutil.copy2(os.path.join(self.samples, "samples", "target.xlsx"), target)
+        engine = ManualOcrEngine([], text="备注：无关内容")
+        report = fill_from_images(ImageFillRequest(
+            images=[os.path.join(self.samples, "samples", "table.png")],
+            target_path=target, output_path=target, mode="fields",
+            append=True,
+            column_plan=[FieldMapping(target="姓名", source="姓名")],
+        ), ocr_engine=engine)
+
+        self.assertEqual(report.written, 0)
+        self.assertTrue(any("未映射" in warning for warning in report.warnings))
+
     def test_image_grid_mode(self):
         target = os.path.join(self.samples, "samples", "target.xlsx")
         out = self._out("img_grid.xlsx")
@@ -458,6 +472,121 @@ class DataSafetyTests(unittest.TestCase):
             wb.close()
         self.assertEqual(sorted(markers), ["A", "B"])
 
+    def test_corrupt_office_targets_are_reported_without_traceback(self):
+        from app.core.errors import AppError
+
+        for extension, kind in ((".docx", "docx_placeholder"),
+                                (".pptx", "pptx_placeholder")):
+            with self.subTest(extension=extension):
+                target = os.path.join(self.tmp, "broken" + extension)
+                with open(target, "wb") as fh:
+                    fh.write(b"not an office package")
+
+                with self.assertRaises(AppError) as caught:
+                    fill_cross_files(CrossFillRequest(
+                        source_paths=[self._csv()], target_paths=[target],
+                        output_dir=os.path.join(self.tmp, "out_broken"),
+                        batch_by_row=False,
+                        mappings=[MappingEntry(source="姓名", target=TargetRef(
+                            kind=kind, placeholder="姓名"))],
+                    ))
+                self.assertIn("无法打开", str(caught.exception))
+
+    def test_macro_enabled_office_targets_are_rejected_with_guidance(self):
+        from app.core.errors import FillError
+
+        for extension, replacement in ((".docm", ".docx"), (".pptm", ".pptx")):
+            with self.subTest(extension=extension):
+                target = os.path.join(self.tmp, "macro" + extension)
+                with open(target, "wb") as fh:
+                    fh.write(b"placeholder")
+
+                with self.assertRaises(FillError) as caught:
+                    fill_cross_files(CrossFillRequest(
+                        source_paths=[self._csv()], target_paths=[target],
+                        output_dir=os.path.join(self.tmp, "out_macro"),
+                        mappings=[MappingEntry(source="姓名", target=TargetRef(
+                            kind="docx_placeholder" if extension == ".docm"
+                            else "pptx_placeholder", placeholder="姓名"))],
+                    ))
+
+                message = str(caught.exception)
+                self.assertIn(extension, message)
+                self.assertIn(replacement, message)
+
+    def test_cross_fill_reports_missing_target_by_name(self):
+        from app.core.errors import DataError
+
+        missing = os.path.join(self.tmp, "missing.xlsx")
+        with self.assertRaises(DataError) as caught:
+            fill_cross_files(CrossFillRequest(
+                source_paths=[self._csv()], target_paths=[missing],
+                output_dir=os.path.join(self.tmp, "out_missing"),
+                mappings=[MappingEntry(source="姓名", target=TargetRef(
+                    kind="xlsx_cell", cell="A1"))],
+            ))
+        self.assertIn("missing.xlsx", str(caught.exception))
+
+    def test_cross_fill_unwritable_output_dir_is_a_user_error(self):
+        from app.core.errors import AppError
+
+        target = self._xlsx(os.path.join(self.tmp, "in", "target.xlsx"))
+        blocker = os.path.join(self.tmp, "blocker")
+        with open(blocker, "w", encoding="utf-8") as fh:
+            fh.write("not a directory")
+        output_dir = os.path.join(blocker, "sub")
+
+        with self.assertRaises(AppError) as caught:
+            fill_cross_files(CrossFillRequest(
+                source_paths=[self._csv()], target_paths=[target],
+                output_dir=output_dir,
+                mappings=[MappingEntry(source="姓名", target=TargetRef(
+                    kind="xlsx_cell", cell="K1"))],
+            ))
+        self.assertIn("输出目录", str(caught.exception))
+
+    def test_text_fill_skips_blank_records_without_leaving_gaps(self):
+        target = self._xlsx(os.path.join(self.tmp, "blank.xlsx"))
+        report = fill_from_text(TextFillRequest(
+            records=[
+                {"姓名": "", "工号": ""},
+                {"姓名": "张三", "工号": "E001"},
+                {"姓名": "李四", "工号": "E002"},
+            ],
+            target_path=target, output_path=target, append=True,
+        ))
+
+        self.assertEqual(report.written, 2)
+        self.assertTrue(any("跳过 1 条空记录" in warning for warning in report.warnings))
+        workbook = load_workbook(target)
+        self.assertEqual(workbook.active["A2"].value, "张三")
+        self.assertEqual(workbook.active["A3"].value, "李四")
+        workbook.close()
+
+    def test_text_preview_skips_blank_records(self):
+        target = self._xlsx(os.path.join(self.tmp, "preview_blank.xlsx"))
+        preview = build_text_preview(TextFillRequest(
+            target_path=target,
+            records=[{"姓名": "", "工号": ""}, {"姓名": "李四", "工号": "E002"}],
+        ))
+        self.assertTrue(preview.ok, preview.issues.to_text())
+        self.assertEqual(preview.total_rows, 1)
+        self.assertEqual(preview.rows[0][0], "李四")
+
+    def test_text_fill_still_writes_mapping_defaults_for_blank_values(self):
+        target = self._xlsx(os.path.join(self.tmp, "default.xlsx"))
+        report = fill_from_text(TextFillRequest(
+            records=[{"姓名": ""}], target_path=target, output_path=target,
+            append=True,
+            column_plan=[FieldMapping(
+                target="姓名", source="姓名", default="匿名")],
+        ))
+
+        self.assertEqual(report.written, 1)
+        workbook = load_workbook(target)
+        self.assertEqual(workbook.active["A2"].value, "匿名")
+        workbook.close()
+
     def test_text_fill_warns_about_duplicate_target_headers(self):
         target = self._xlsx(os.path.join(self.tmp, "dup.xlsx"),
                             rows=[["姓名", "姓名"], ["旧", "旧"]])
@@ -621,6 +750,142 @@ class WordPlaceholderFormatTests(unittest.TestCase):
         cell = output.tables[0].cell(0, 0)
         self.assertEqual(cell.text, "张三")
         self.assertTrue(cell.paragraphs[0].runs[0].bold)
+
+
+class PlaceholderSafetyTests(unittest.TestCase):
+    """Placeholder substitution must not mutate templates or re-substitute data."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_ph_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _source(self, text="a,b\n{{b}},X\n"):
+        path = os.path.join(self.tmp, "source.csv")
+        with open(path, "w", encoding="utf-8-sig") as fh:
+            fh.write(text)
+        return path
+
+    def _placeholders(self, kind):
+        return [
+            MappingEntry(source="a", target=TargetRef(kind=kind, placeholder="a")),
+            MappingEntry(source="b", target=TargetRef(kind=kind, placeholder="b")),
+        ]
+
+    def test_docx_inserted_value_is_not_substituted_again(self):
+        import docx
+
+        template = os.path.join(self.tmp, "t.docx")
+        document = docx.Document()
+        document.add_paragraph("{{a}}")
+        document.save(template)
+        out_dir = os.path.join(self.tmp, "out")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[self._source()], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=self._placeholders("docx_placeholder"),
+        ))
+
+        text = docx.Document(os.path.join(out_dir, "t.docx")).paragraphs[0].text
+        self.assertEqual(text, "{{b}}")
+
+    def test_docx_without_headers_does_not_gain_header_parts(self):
+        import docx
+        import zipfile
+
+        def parts(path):
+            with zipfile.ZipFile(path) as archive:
+                return {name for name in archive.namelist()
+                        if name.startswith("word/header")
+                        or name.startswith("word/footer")}
+
+        template = os.path.join(self.tmp, "plain.docx")
+        document = docx.Document()
+        document.add_paragraph("{{a}}")
+        document.save(template)
+        self.assertEqual(parts(template), set())
+
+        out_dir = os.path.join(self.tmp, "out_parts")
+        fill_cross_files(CrossFillRequest(
+            source_paths=[self._source()], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=self._placeholders("docx_placeholder"),
+        ))
+
+        self.assertEqual(parts(os.path.join(out_dir, "plain.docx")), set())
+
+    def test_multiple_and_adjacent_docx_placeholders(self):
+        import docx
+
+        template = os.path.join(self.tmp, "multi.docx")
+        document = docx.Document()
+        document.add_paragraph("{{a}}{{b}}-{{a}}")
+        document.save(template)
+        out_dir = os.path.join(self.tmp, "out_multi")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[self._source("a,b\nA,B\n")], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=self._placeholders("docx_placeholder"),
+        ))
+
+        text = docx.Document(os.path.join(out_dir, "multi.docx")).paragraphs[0].text
+        self.assertEqual(text, "AB-A")
+
+    def test_pptx_inserted_value_is_not_substituted_again(self):
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        template = os.path.join(self.tmp, "t.pptx")
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1))
+        box.text_frame.text = "{{a}}"
+        presentation.save(template)
+        out_dir = os.path.join(self.tmp, "out_ppt")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[self._source()], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=self._placeholders("pptx_placeholder"),
+        ))
+
+        output = Presentation(os.path.join(out_dir, "t.pptx"))
+        text = output.slides[0].shapes[0].text_frame.text
+        self.assertEqual(text, "{{b}}")
+
+    def test_pptx_table_cell_keeps_its_run_formatting(self):
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        template = os.path.join(self.tmp, "cell.pptx")
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        shape = slide.shapes.add_table(
+            1, 1, Inches(1), Inches(1), Inches(3), Inches(1))
+        run = shape.table.cell(0, 0).text_frame.paragraphs[0].add_run()
+        run.text = "占位"
+        run.font.bold = True
+        presentation.save(template)
+
+        source = os.path.join(self.tmp, "cell.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名\n张三\n")
+        out_dir = os.path.join(self.tmp, "out_cell_ppt")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=[MappingEntry(source="姓名", target=TargetRef(
+                kind="pptx_table_cell", slide=0, table=0, row=0, col=0))],
+        ))
+
+        output = Presentation(os.path.join(out_dir, "cell.pptx"))
+        cell = output.slides[0].shapes[0].table.cell(0, 0)
+        self.assertEqual(cell.text_frame.text, "张三")
+        self.assertTrue(cell.text_frame.paragraphs[0].runs[0].font.bold)
 
 
 if __name__ == "__main__":

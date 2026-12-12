@@ -95,7 +95,7 @@ Linux / CI（无显示器）下：
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-当前基线 **169 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
+当前基线 **201 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
 
 ## 3. 架构
 
@@ -204,6 +204,11 @@ office-table-filler/
   返回 `False` 阻止关闭，而不是销毁运行中的 `QThread`（会直接终止进程）。
   `QThread.terminate()` 禁止使用。
 
+- **并发保存**：`OpenpyxlEngine` 记录打开时的 `(mtime, size)`，保存前再比对；
+  目标在填写期间被 Excel / WPS / 另一个任务改写时拒绝覆盖并给出中文提示。
+  同一目标的保存用进程内锁串行化，避免两个页签同时写同一文件时后写覆盖先写。
+  （跨进程/跨输出文件的并发目前只保证不损坏文件，仍是“最后写入者生效”。）
+
 - **安全输出**：所有写文件走 `safeio.save_with_backup()`——先写临时文件再原子替换，
   覆盖已有文件前生成 `文件名.bak-时间戳`；失败不会留下半成品。
 
@@ -266,6 +271,9 @@ office-table-filler/
 - 直接读写引擎保留单元格值与样式，但复杂对象（图表、透视表）可能丢失。
 - Word/PPT 表格行追加依赖 python-docx / python-pptx；复杂模板请在目标程序中复核。
 - `.xls`（旧版二进制）不支持，请另存为 `.xlsx`。
+- `.docm` / `.pptm`（宏启用文档）不支持：python-docx 无法打开 `.docm`，
+  python-pptx 保存 `.pptm` 会丢掉 `vbaProject.bin`；请先另存为 `.docx` / `.pptx`。
+  `.xlsm` / `.xltm` 通过 openpyxl `keep_vba` 保留宏。
 - COM 引擎需要已安装 Office 或 WPS，且未在本机验证（本机未装 Office）。
 - 跨文件框选复制仅支持 Windows，且需要正在运行的可见 Excel / WPS；
   WPS 若不支持 `RangeFromPoint` 会提示改用 Microsoft Excel。

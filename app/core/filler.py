@@ -128,7 +128,10 @@ def _copy_to_output(src: str, output: str,
         return src
     directory = os.path.dirname(os.path.abspath(output))
     if directory and not os.path.isdir(directory):
-        os.makedirs(directory, exist_ok=True)
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            raise FillError(f"无法创建输出目录：{directory}（{exc}）") from exc
     saved, _ = save_with_backup(
         output, lambda tmp: shutil.copy2(src, tmp), backup=True,
         warnings=warnings)
@@ -315,6 +318,10 @@ def fill_from_images(request: ImageFillRequest,
                             f"{os.path.basename(image_path)}：未识别到可填写的字段内容，已跳过。")
                         continue
                     row = build_row(fields)
+                    if not any(clean_text(value) for value in row):
+                        report.warn(
+                            f"{os.path.basename(image_path)}：字段未映射到目标列，已跳过。")
+                        continue
                     engine.write_row(sheet, cursor_row, row)
                     report.add(FillRecord(
                         target=f"{sheet}!{_col_letter(1)}{cursor_row}",
@@ -418,16 +425,27 @@ def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = Non
         # Resolve the plan once, then reuse it for every record.
         build_row = row_writer_from_plan(plan, header_map, width)
         pending: list[list[object]] = []
+        write_row = start_row
+        skipped = 0
         for offset, record in enumerate(records):
             if offset % 200 == 0:
                 raise_if_cancelled(should_stop)
             row = build_row(record)
+            if not any(clean_text(value) for value in row):
+                # validate_records() tells the user blank rows are skipped;
+                # writing them anyway appended stray blank rows.  Check the
+                # built row so mapping defaults still produce a real row.
+                skipped += 1
+                continue
             pending.append(row)
             report.add(FillRecord(
-                target=f"{sheet}!{_col_letter(1)}{start_row + offset}",
+                target=f"{sheet}!{_col_letter(1)}{write_row}",
                 value=" | ".join(str(v) for v in row),
                 source=f"记录{offset + 1}", file=request.target_path,
             ))
+            write_row += 1
+        if skipped:
+            report.warn(f"跳过 {skipped} 条空记录。")
         # One bulk write; a per-row call re-resolves the worksheet every time.
         if pending:
             eng.write_rows(sheet, start_row, pending)
@@ -520,20 +538,21 @@ def _set_docx_cell(cell, text: str) -> None:
         first.add_run(text)
 
 
-def _token_spans(text: str, tokens: list[tuple[str, str]]) -> list[tuple[int, int, str]]:
-    """Find non-overlapping placeholder spans, longest token first.
+def _token_spans(text: str, tokens: list[tuple[str, str, str]]) -> list[tuple[int, int, str, str]]:
+    """Find placeholder spans, longest token first.
 
-    ``{{姓名}}`` must win over ``{姓名}`` (which is a substring of it), hence
-    the length sort.
+    ``tokens`` is ``(literal, key, replacement)``.  ``{{姓名}}`` must win over
+    ``{姓名}`` (which is a substring of it), hence the length sort.  Returned
+    spans are ``(start, end, key, replacement)``.
     """
     ordered = sorted(tokens, key=lambda item: -len(item[0]))
-    spans: list[tuple[int, int, str]] = []
+    spans: list[tuple[int, int, str, str]] = []
     cursor = 0
     while cursor < len(text):
         match = None
-        for token, replacement in ordered:
+        for token, key, replacement in ordered:
             if token and text.startswith(token, cursor):
-                match = (cursor, cursor + len(token), replacement)
+                match = (cursor, cursor + len(token), key, replacement)
                 break
         if match is None:
             cursor += 1
@@ -543,28 +562,32 @@ def _token_spans(text: str, tokens: list[tuple[str, str]]) -> list[tuple[int, in
     return spans
 
 
-def _replace_in_paragraph(paragraph, tokens: list[tuple[str, str]]) -> bool:
+def _replace_in_paragraph(paragraph,
+                          tokens: list[tuple[str, str, str]]) -> list[str]:
     """Replace placeholders inside one paragraph, preserving run formatting.
 
     The old implementation flattened the whole paragraph into its first run,
     which silently dropped bold/colour/font settings for the rest of the text.
     Here only runs that actually overlap a placeholder are rewritten; every
     other run is left completely untouched.
+
+    Returns the keys of the placeholders that were replaced, one entry per
+    occurrence, so callers can report an accurate count.
     """
     runs = paragraph.runs
     if not runs:
         full = paragraph.text
         spans = _token_spans(full, tokens)
         if not spans:
-            return False
+            return []
         paragraph.add_run(_apply_spans(full, spans))
-        return True
+        return [span[2] for span in spans]
 
     texts = [run.text or "" for run in runs]
     full = "".join(texts)
     spans = _token_spans(full, tokens)
     if not spans:
-        return False
+        return []
 
     # Character range each run covers in the concatenated paragraph.
     ranges: list[tuple[int, int]] = []
@@ -573,6 +596,7 @@ def _replace_in_paragraph(paragraph, tokens: list[tuple[str, str]]) -> bool:
         ranges.append((cursor, cursor + len(text)))
         cursor += len(text)
 
+    replaced: list[str] = []
     for index, (start, end) in enumerate(ranges):
         overlapping = [span for span in spans if span[0] < end and span[1] > start]
         if not overlapping:
@@ -588,16 +612,17 @@ def _replace_in_paragraph(paragraph, tokens: list[tuple[str, str]]) -> bool:
             # The replacement is emitted by the run that starts the placeholder;
             # later runs inside the same placeholder drop their characters.
             if position == span[0]:
-                parts.append(span[2])
+                parts.append(span[3])
+                replaced.append(span[2])
             position = min(span[1], end)
         runs[index].text = "".join(parts)
-    return True
+    return replaced
 
 
-def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
+def _apply_spans(text: str, spans: list[tuple[int, int, str, str]]) -> str:
     parts: list[str] = []
     cursor = 0
-    for start, end, replacement in spans:
+    for start, end, _key, replacement in spans:
         parts.append(text[cursor:start])
         parts.append(replacement)
         cursor = end
@@ -611,6 +636,11 @@ def _iter_docx_paragraphs(container):
     ``Document.paragraphs`` only covers the body, so placeholders inside a
     table cell, a nested table or a page header/footer used to be ignored even
     though users clearly expect them to be filled.
+
+    Existing header/footer parts are checked via ``is_linked_to_previous``
+    before touching them: reading ``section.even_page_header.paragraphs`` on a
+    document that has none makes python-docx *create* six empty header/footer
+    parts, which mutates the template and bloats the output.
     """
     seen: set[int] = set()
 
@@ -631,10 +661,11 @@ def _iter_docx_paragraphs(container):
                      "even_page_header", "even_page_footer"):
             try:
                 part = getattr(section, name, None)
+                if part is None or part.is_linked_to_previous:
+                    continue
             except Exception:  # noqa: BLE001 - malformed section definition
-                part = None
-            if part is not None:
-                yield from walk(part)
+                continue
+            yield from walk(part)
 
 
 def _iter_pptx_text_frames(shape):
@@ -650,40 +681,43 @@ def _iter_pptx_text_frames(shape):
             yield from _iter_pptx_text_frames(child)
 
 
-def _replace_in_runs(container, mapping: dict[str, str]) -> int:
+def _placeholder_tokens(mapping: dict[str, str]) -> list[tuple[str, str, str]]:
+    return [(token, key, str(mapping[key]))
+            for key in mapping
+            for token in ("{{" + key + "}}", "{" + key + "}")]
+
+
+def _replace_in_runs(container, mapping: dict[str, str]) -> dict[str, int]:
     """Replace ``{key}`` / ``{{key}}`` placeholders across a container's runs.
 
     ``container`` is anything exposing ``paragraphs`` (a docx ``Document`` /
-    table cell / header, or a pptx ``TextFrame``).
+    table cell / header, or a pptx ``TextFrame``).  Returns how many times each
+    placeholder key was replaced.
     """
     if not mapping:
-        return 0
-    tokens = [(token, str(mapping[key]))
-              for key in mapping
-              for token in ("{{" + key + "}}", "{" + key + "}")]
-    count = 0
+        return {}
+    tokens = _placeholder_tokens(mapping)
+    counts: dict[str, int] = {}
     for paragraph in container.paragraphs:
         if "{" not in (paragraph.text or ""):
             continue
-        if _replace_in_paragraph(paragraph, tokens):
-            count += 1
-    return count
+        for key in _replace_in_paragraph(paragraph, tokens):
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
-def _replace_in_docx(document, mapping: dict[str, str]) -> int:
+def _replace_in_docx(document, mapping: dict[str, str]) -> dict[str, int]:
     """Replace placeholders in body text, tables, headers and footers."""
     if not mapping:
-        return 0
-    tokens = [(token, str(mapping[key]))
-              for key in mapping
-              for token in ("{{" + key + "}}", "{" + key + "}")]
-    count = 0
+        return {}
+    tokens = _placeholder_tokens(mapping)
+    counts: dict[str, int] = {}
     for paragraph in _iter_docx_paragraphs(document):
         if "{" not in (paragraph.text or ""):
             continue
-        if _replace_in_paragraph(paragraph, tokens):
-            count += 1
-    return count
+        for key in _replace_in_paragraph(paragraph, tokens):
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def _apply_docx(path: str, output: str, entries: list[MappingEntry],
@@ -693,7 +727,17 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
         import docx  # type: ignore
     except Exception as exc:
         raise DataError("未安装 python-docx，无法写入 Word 文件。") from exc
-    document = docx.Document(path)
+    try:
+        document = docx.Document(path)
+    except Exception as exc:  # noqa: BLE001 - corrupt / not-a-docx package
+        raise FillError(f"无法打开 Word 模板：{exc}") from exc
+    # Collect every placeholder first and replace them in a single pass.  The
+    # old code replaced one mapping at a time, so a value that itself looked
+    # like ``{{other}}`` was replaced again by the next mapping (silent data
+    # corruption).  One pass over the original text cannot recurse.
+    placeholder_values: dict[str, str] = {}
+    placeholder_entries: list[MappingEntry] = []
+    effective: dict[str, int] = {}
     for entry in entries:
         ref = entry.target
         value = apply_transform(record.get(entry.source, entry.default), entry.transform)
@@ -730,11 +774,25 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
                 report.add(FillRecord(target=ref.describe(), value="行" + str(r_offset + 1),
                                       source=entry.source, file=output))
         elif ref.kind == "docx_placeholder":
-            mapping = {ref.placeholder: value}
-            count = _replace_in_docx(document, mapping)
-            report.add(FillRecord(target=ref.describe(), value=value,
-                                  source=entry.source, file=output,
-                                  message=f"替换 {count} 处" if count else "未找到占位符"))
+            if ref.placeholder in placeholder_values:
+                report.warn(
+                    f"Word 占位符 {{{{{ref.placeholder}}}}} 被多条映射使用，"
+                    "只有最后一条的值会写入。")
+            placeholder_values[ref.placeholder] = value
+            placeholder_entries.append(entry)
+            effective[ref.placeholder] = len(placeholder_entries) - 1
+    if placeholder_values:
+        counts = _replace_in_docx(document, placeholder_values)
+        for index, entry in enumerate(placeholder_entries):
+            key = entry.target.placeholder
+            count = counts.get(key, 0)
+            superseded = effective.get(key) != index
+            report.add(FillRecord(
+                target=entry.target.describe(),
+                value=placeholder_values[key],
+                source=entry.source, file=output,
+                message=(f"替换 {count} 处" if count else "未找到占位符")
+                if not superseded else "被后续同占位符映射覆盖，未写入"))
     save_with_backup(output, lambda tmp: document.save(tmp), backup=backup,
                      warnings=report.warnings)
 
@@ -746,7 +804,13 @@ def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
         from pptx import Presentation  # type: ignore
     except Exception as exc:
         raise DataError("未安装 python-pptx，无法写入 PPT 文件。") from exc
-    prs = Presentation(path)
+    try:
+        prs = Presentation(path)
+    except Exception as exc:  # noqa: BLE001 - corrupt / not-a-pptx package
+        raise FillError(f"无法打开 PowerPoint 模板：{exc}") from exc
+    placeholder_values: dict[str, str] = {}
+    placeholder_entries: list[MappingEntry] = []
+    effective: dict[str, int] = {}
     for entry in entries:
         ref = entry.target
         value = apply_transform(record.get(entry.source, entry.default), entry.transform)
@@ -760,21 +824,58 @@ def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
             table = shape.table
             if ref.row < 0 or ref.row >= len(table.rows) or ref.col < 0 or ref.col >= len(table.columns):
                 raise FillError(f"PPT 表格单元格超出范围：{ref.row},{ref.col}")
-            table.cell(ref.row, ref.col).text = value
+            _set_pptx_cell(table.cell(ref.row, ref.col), value)
             report.add(FillRecord(target=ref.describe(), value=value,
                                   source=entry.source, file=output))
         elif ref.kind == "pptx_placeholder":
-            mapping = {ref.placeholder: value}
-            replaced = 0
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    for text_frame in _iter_pptx_text_frames(shape):
-                        replaced += _replace_in_runs(text_frame, mapping)
-            report.add(FillRecord(target=ref.describe(), value=value,
-                                  source=entry.source, file=output,
-                                  message=f"替换 {replaced} 处" if replaced else "未找到占位符"))
+            if ref.placeholder in placeholder_values:
+                report.warn(
+                    f"PPT 占位符 {{{{{ref.placeholder}}}}} 被多条映射使用，"
+                    "只有最后一条的值会写入。")
+            placeholder_values[ref.placeholder] = value
+            placeholder_entries.append(entry)
+            effective[ref.placeholder] = len(placeholder_entries) - 1
+    if placeholder_values:
+        counts: dict[str, int] = {}
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                for text_frame in _iter_pptx_text_frames(shape):
+                    for key, number in _replace_in_runs(text_frame, placeholder_values).items():
+                        counts[key] = counts.get(key, 0) + number
+        for index, entry in enumerate(placeholder_entries):
+            key = entry.target.placeholder
+            count = counts.get(key, 0)
+            superseded = effective.get(key) != index
+            report.add(FillRecord(
+                target=entry.target.describe(),
+                value=placeholder_values[key],
+                source=entry.source, file=output,
+                message=(f"替换 {count} 处" if count else "未找到占位符")
+                if not superseded else "被后续同占位符映射覆盖，未写入"))
     save_with_backup(output, lambda tmp: prs.save(tmp), backup=backup,
                      warnings=report.warnings)
+
+
+def _set_pptx_cell(cell, text: str) -> None:
+    """Write *text* into a PPT table cell without discarding its formatting.
+
+    ``cell.text = ...`` rebuilds the text frame and drops the run font/colour
+    of a formatted template cell; reusing the first paragraph/run keeps it.
+    """
+    paragraphs = cell.text_frame.paragraphs
+    if not paragraphs:
+        cell.text = text
+        return
+    first = paragraphs[0]
+    for extra in paragraphs[1:]:
+        for run in extra.runs:
+            run.text = ""
+    if first.runs:
+        first.runs[0].text = text
+        for run in first.runs[1:]:
+            run.text = ""
+    else:
+        first.add_run().text = text
 
 
 def _find_table_shape(slide, table_index: int):
@@ -929,6 +1030,11 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         raise DataError("请选择至少一个目标文件。")
     if not request.mappings:
         raise DataError("请至少添加一条字段映射。")
+    # Fail with the file name instead of a bare FileNotFoundError from the copy
+    # step (a target can be deleted between the file picker and the run).
+    missing = [path for path in request.target_paths if not os.path.isfile(path)]
+    if missing:
+        raise DataError(f"目标文件不存在：{missing[0]}")
 
     sources = merge_sources(request.source_paths, request.source_sheet, request.source_header_row)
     records = sources.as_records()
@@ -967,7 +1073,10 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         report.output_path = output_dir
         return report
 
-    os.makedirs(output_dir, exist_ok=True)
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as exc:
+        raise FillError(f"无法创建输出目录：{output_dir}（{exc}）") from exc
     reserved: set[str] = set()
     renamed: list[str] = []
 
@@ -986,6 +1095,18 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         if not entries:
             report.warn(f"跳过 {base}：没有适用于该目标的映射。")
             continue
+        if lower.endswith(".docm"):
+            # python-docx rejects macro-enabled Word files with "not a Word
+            # file"; report that clearly instead of letting a ValueError escape.
+            raise FillError(
+                f"{base} 是宏启用的 Word 文档（.docm），暂不支持；"
+                "请在 Word 中另存为 .docx 后再填。")
+        if lower.endswith(".pptm"):
+            # python-pptx silently drops vbaProject.bin when saving, which
+            # would strip the presentation's macros.
+            raise FillError(
+                f"{base} 是宏启用的 PowerPoint 文档（.pptm），暂不支持；"
+                "请在 PowerPoint 中另存为 .pptx 后再填。")
         try:
             if lower.endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
                 out = plan(target, 0, 1)

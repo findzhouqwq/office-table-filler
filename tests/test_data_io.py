@@ -31,6 +31,18 @@ class DuplicateHeaderTests(unittest.TestCase):
         table = TableData(["a", "a", "a_2"], [])
         self.assertEqual(table.record_keys(), ["a", "a_2", "a_2_2"])
 
+    def test_blank_headers_are_not_reported_as_duplicates(self):
+        table = TableData(["", ""], [["x", "y"]])
+        self.assertEqual(table.duplicate_headers(), [])
+        self.assertEqual(table.as_records(), [{"列1": "x", "列2": "y"}])
+        self.assertEqual(table.warnings, [])
+
+    def test_row_wider_than_header_keeps_extra_cells(self):
+        table = TableData(["姓名"], [["张三", "备注一", "备注二"]])
+        self.assertEqual(table.as_records(), [
+            {"姓名": "张三", "列2": "备注一", "列3": "备注二"}])
+        self.assertTrue(any("多于表头" in warning for warning in table.warnings))
+
     def test_merge_sources_preserves_duplicate_columns_from_each_file(self):
         first = os.path.join(self.tmp, "a.csv")
         second = os.path.join(self.tmp, "b.csv")
@@ -83,6 +95,54 @@ class SourceReadingTests(unittest.TestCase):
 
         self.assertEqual(table.headers, ["姓名", "备注"])
         self.assertEqual(table.rows, [["张三", "第一行\n第二行"]])
+
+    def test_csv_field_too_large_raises_a_user_facing_error(self):
+        from app.core.data_io import load_delimited
+        from app.core.errors import DataError
+
+        path = os.path.join(self.tmp, "huge.csv")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('姓名,备注\n张三,"' + "x" * 200000 + '"\n')
+
+        with self.assertRaises(DataError) as caught:
+            load_delimited(path)
+        self.assertIn("CSV", str(caught.exception))
+
+    def test_header_row_beyond_the_file_is_a_data_error(self):
+        from app.core.data_io import load_delimited
+        from app.core.errors import DataError
+
+        path = os.path.join(self.tmp, "short.csv")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("a,b\n1,2\n")
+
+        with self.assertRaises(DataError) as caught:
+            load_delimited(path, header_row=9)
+        self.assertIn("表头行", str(caught.exception))
+
+    def test_ragged_csv_row_keeps_columns_beyond_the_header(self):
+        from app.core.data_io import load_delimited
+
+        path = os.path.join(self.tmp, "ragged.csv")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("a,b\n1,2,3,4\n")
+
+        table = load_delimited(path)
+
+        self.assertEqual(table.headers, ["a", "b", "列3", "列4"])
+        self.assertEqual(table.as_records(), [
+            {"a": "1", "b": "2", "列3": "3", "列4": "4"}])
+
+    def test_json_rows_must_be_an_array(self):
+        from app.core.data_io import load_json_table
+        from app.core.errors import DataError
+
+        path = os.path.join(self.tmp, "bad.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"headers": ["a"], "rows": "not-a-list"}')
+
+        with self.assertRaises(DataError):
+            load_json_table(path)
 
     def test_corrupt_workbook_raises_a_user_facing_error(self):
         from app.core.errors import EngineError

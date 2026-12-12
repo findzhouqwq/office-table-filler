@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from .errors import MappingError
 from .mapping import resolve_column
 from .models import KIND_EXTENSIONS, FieldMapping, MappingEntry
-from .utils import norm_header
+from .utils import clean_text, norm_header
 
 _CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d{1,7})$")
 _MAX_COL = 16384
@@ -186,7 +186,7 @@ def validate_records(records: list[dict], plan: list[FieldMapping] | None = None
         for name in required:
             if str(record.get(name, "") or "").strip() == "":
                 result.error(f"必填字段 “{name}” 为空。", f"第{index}行")
-        if all(str(v).strip() == "" for v in values):
+        if all(clean_text(v) == "" for v in values):
             empty_rows += 1
             continue
         signature = tuple(str(record.get(k, "")) for k in sorted(record))
@@ -197,7 +197,9 @@ def validate_records(records: list[dict], plan: list[FieldMapping] | None = None
         else:
             signatures[signature] = index
     if empty_rows:
-        result.warning(f"有 {empty_rows} 行内容为空，执行时会跳过。")
+        result.warning(
+            f"有 {empty_rows} 行内容为空，执行时通常会跳过"
+            "（列映射配置了默认值时仍会写入）。")
     return result
 
 
@@ -305,17 +307,31 @@ def validate_cross_request(request, source_headers: list[str],
         for path in request.target_paths:
             if not os.path.isfile(path):
                 result.error(f"目标文件不存在：{path}")
+            elif path.lower().endswith(".docm"):
+                result.error(
+                    f"暂不支持宏启用的 Word 文档（{os.path.basename(path)}），"
+                    "请另存为 .docx 后再填。")
+            elif path.lower().endswith(".pptm"):
+                result.error(
+                    f"暂不支持宏启用的 PowerPoint 文档（{os.path.basename(path)}），"
+                    "请另存为 .pptx 后再填。")
     result.extend(validate_records(records))
     result.extend(validate_cross_mappings(request.mappings, source_headers, request.target_paths))
-    if request.output_dir:
+    # Cross fill defaults to the first target's folder when no output dir is
+    # given; check that folder too, otherwise an unwritable target folder is
+    # only discovered after the sources have been read.
+    effective_dir = request.output_dir
+    if not effective_dir and request.target_paths:
+        effective_dir = os.path.dirname(os.path.abspath(request.target_paths[0]))
+    if effective_dir:
         try:
-            os.makedirs(request.output_dir, exist_ok=True)
+            os.makedirs(effective_dir, exist_ok=True)
         except OSError as exc:
             result.error(f"无法创建输出目录：{exc}")
         else:
-            if not writable_directory(request.output_dir):
+            if not writable_directory(effective_dir):
                 result.error(
-                    f"输出目录不可写：{request.output_dir}\n"
+                    f"输出目录不可写：{effective_dir}\n"
                     "该目录可能被“受控文件夹访问”或安全软件保护，"
                     "请换到文档目录或关闭保护后重试。")
     return result

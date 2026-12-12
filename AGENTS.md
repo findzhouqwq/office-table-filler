@@ -77,7 +77,7 @@ installer/              安装与发布脚本
 ## 5. 测试
 
 - 使用标准库 `unittest`，入口 `python -m unittest discover -s tests`。
-- 当前基线：**169 个用例**（OCR / Windows 相关用例在缺依赖时跳过，跳过数随环境变化）。
+- 当前基线：**201 个用例**（OCR / Windows 相关用例在缺依赖时跳过，跳过数随环境变化）。
 - 新增 core 行为时补单元测试；GUI 交互用 `QT_QPA_PLATFORM=offscreen` 验证。
 - 不要为了通过测试而删除跳过逻辑或放宽断言。
 

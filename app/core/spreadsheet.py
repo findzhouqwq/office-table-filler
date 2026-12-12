@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from typing import Iterable, Sequence
 
 from .errors import EngineError, FillError
@@ -25,6 +26,7 @@ try:  # pragma: no cover - import guard
     from openpyxl import load_workbook
     from openpyxl.utils import get_column_letter, column_index_from_string
     from openpyxl.utils.cell import range_boundaries
+    from openpyxl.cell.cell import MergedCell
     from openpyxl.worksheet.worksheet import Worksheet
 
     _HAS_OPENPYXL = True
@@ -47,6 +49,8 @@ _FILE_FORMATS = {
     ".xlsm": 52,   # xlOpenXMLWorkbookMacroEnabled
     ".xlsb": 50,   # xlExcel12
     ".xls": 56,    # xlExcel8
+    ".xltx": 54,   # xlOpenXMLTemplate
+    ".xltm": 53,   # xlOpenXMLTemplateMacroEnabled
 }
 
 
@@ -210,7 +214,11 @@ _MAX_ROW = 1048576
 # Excel rejects longer cell text and (older versions) control characters; write
 # them as-is and the workbook can be marked as corrupted.
 _MAX_CELL_TEXT = 32767
-_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# Control characters, lone surrogates and the two non-characters are rejected
+# by openpyxl/lxml at save time; stripping them here keeps the failure local to
+# the cell instead of aborting the save with an encoding traceback.
+_ILLEGAL_XML_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _dimension_bounds(ws) -> tuple[int, int, int, int] | None:
@@ -261,6 +269,12 @@ def _set_cell_value(cell, value: object) -> None:
     ``=HYPERLINK(...)``).  openpyxl treats such strings as formulas, which is a
     spreadsheet-injection risk, so force them to be plain text.
     """
+    if isinstance(cell, MergedCell):
+        # openpyxl returns a read-only MergedCell for every covered coordinate;
+        # assigning to it used to raise a bare AttributeError mid-run.
+        raise FillError(
+            f"单元格 {cell.coordinate} 位于合并区域内，不能直接写入；"
+            "请先取消合并或改用该区域左上角的单元格。")
     value = _clean_cell_text(value)
     cell.value = value
     if isinstance(value, str) and value.startswith("="):
@@ -285,6 +299,15 @@ class OpenpyxlEngine(SpreadsheetEngine):
         self._wb = None
         self._active = ""
         self._read_only = False
+        self._opened_signature: tuple[int, int] | None = None
+
+    @staticmethod
+    def _file_signature(path: str) -> tuple[int, int] | None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
 
     # -- lifecycle ---------------------------------------------------------
     def open(self, path: str, keep_vba: bool = False, read_only: bool = False,
@@ -303,7 +326,10 @@ class OpenpyxlEngine(SpreadsheetEngine):
         self._read_only = bool(read_only)
         # ``keep_vba`` is only meaningful when the workbook is saved again, and
         # openpyxl does not accept it for a read-only (streaming) workbook.
-        keep = (keep_vba or self.path.lower().endswith(".xlsm")) and not self._read_only
+        # ``.xltm`` is a macro-enabled *template*; treating it like a plain
+        # template would silently drop its vbaProject on save.
+        macro_enabled = self.path.lower().endswith((".xlsm", ".xltm"))
+        keep = (keep_vba or macro_enabled) and not self._read_only
         try:
             self._wb = load_workbook(
                 self.path,
@@ -313,11 +339,24 @@ class OpenpyxlEngine(SpreadsheetEngine):
             )
         except Exception as exc:  # noqa: BLE001 - corrupt / unsupported workbook
             raise EngineError(f"无法打开表格文件：{exc}") from exc
+        self._opened_signature = self._file_signature(self.path)
         self._active = self._wb.active.title if self._wb.active else ""
 
     def close(self) -> None:
         if self._wb is not None:
-            self._wb.close()
+            # openpyxl keeps a separate ZipFile for vbaProject.bin; closing the
+            # workbook leaves it pointing at an already-closed stream, which
+            # makes ``ZipFile.__del__`` raise an ignored ValueError at exit.
+            vba_archive = getattr(self._wb, "vba_archive", None)
+            try:
+                self._wb.close()
+            except Exception:  # noqa: BLE001 - cleanup must not mask the real error
+                pass
+            if vba_archive is not None:
+                try:
+                    vba_archive.close()
+                except Exception:  # noqa: BLE001 - upstream cleanup detail
+                    pass
             self._wb = None
 
     def _require_writable(self) -> None:
@@ -330,10 +369,20 @@ class OpenpyxlEngine(SpreadsheetEngine):
             raise FillError("工作簿尚未打开。")
         self._require_writable()
         target = os.path.abspath(path or self.path)
-        ensure_parent(target)
-        save_with_backup(target, lambda tmp: self._wb.save(tmp),
-                         backup=backup, warnings=warnings)
-        self.path = target
+        with target_save_lock(target):
+            if target == self.path and self._opened_signature is not None:
+                current = self._file_signature(target)
+                if current is not None and current != self._opened_signature:
+                    # Another task / Excel / WPS wrote the file while we were
+                    # filling it.  Saving now would silently discard that change.
+                    raise FillError(
+                        f"目标文件在填写期间已被其他程序或任务修改，为避免覆盖已停止保存：{target}\n"
+                        "请关闭占用该文件的程序后重新执行。")
+            ensure_parent(target)
+            save_with_backup(target, lambda tmp: self._wb.save(tmp),
+                             backup=backup, warnings=warnings)
+            self.path = target
+            self._opened_signature = self._file_signature(target)
         return target
 
     # -- inspection --------------------------------------------------------
@@ -349,7 +398,13 @@ class OpenpyxlEngine(SpreadsheetEngine):
         self._active = real
 
     def _ws(self, sheet: str) -> Worksheet:
-        return self._wb[self.sheet_name(sheet)]
+        ws = self._wb[self.sheet_name(sheet)]
+        if not hasattr(ws, "iter_rows"):
+            # Chart sheets (and other non-cell sheets) have no max_row /
+            # iter_rows; accessing them used to raise a bare AttributeError.
+            raise EngineError(
+                f"工作表「{self.sheet_name(sheet)}」不是可读写的数据表（可能是图表页）。")
+        return ws
 
     def worksheet(self, sheet: str = "") -> Worksheet:
         return self._ws(sheet)
@@ -720,4 +775,21 @@ def open_for_reading(path: str) -> SpreadsheetEngine:
 def ensure_parent(path: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent and not os.path.isdir(parent):
-        os.makedirs(parent, exist_ok=True)
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            # A raw OSError here would surface as a traceback in the GUI when
+            # the output path points inside a file / an unwritable folder.
+            raise FillError(f"无法创建输出目录：{parent}（{exc}）") from exc
+
+
+# One lock per target so two fill threads cannot pass the "file unchanged"
+# check together and then overwrite each other's result.
+_SAVE_LOCKS: dict[str, threading.Lock] = {}
+_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def target_save_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path))
+    with _SAVE_LOCKS_GUARD:
+        return _SAVE_LOCKS.setdefault(key, threading.Lock())

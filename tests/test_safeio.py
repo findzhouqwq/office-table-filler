@@ -334,6 +334,44 @@ class AtomicWriteSafetyTests(unittest.TestCase):
         with open(target, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "original")
 
+    def test_restore_failure_removes_temp_and_keeps_recovery(self):
+        import app.core.safeio as safeio
+        from app.core.errors import FillError
+
+        target = os.path.join(self.tmp, "guarded", "out.txt")
+        os.makedirs(os.path.dirname(target))
+        self._write(target, "original")
+
+        created: list[str] = []
+        real_mkstemp = safeio.tempfile.mkstemp
+
+        def recording_mkstemp(prefix="", suffix="", dir=None):
+            fd, path = real_mkstemp(prefix=prefix, suffix=suffix, dir=dir)
+            created.append(path)
+            return fd, path
+
+        def always_fails(src, dst):
+            raise OSError("restore failed")
+
+        real_probe = safeio.probe_cache
+        real_copy_over = safeio._copy_over
+        safeio.probe_cache = lambda directory: False
+        safeio._copy_over = always_fails
+        safeio.tempfile.mkstemp = recording_mkstemp
+        try:
+            with self.assertRaises(FillError):
+                safeio.atomic_write(target, lambda tmp: self._write(tmp, "new"))
+        finally:
+            safeio.tempfile.mkstemp = real_mkstemp
+            safeio._copy_over = real_copy_over
+            safeio.probe_cache = real_probe
+
+        # created[0] is the half-built payload, created[1] the recovery copy.
+        self.assertEqual(len(created), 2)
+        self.assertFalse(os.path.exists(created[0]), "临时文件未清理")
+        self.assertTrue(os.path.isfile(created[1]), "恢复副本应保留给用户")
+        os.remove(created[1])
+
     def test_fallback_removes_a_partial_new_file(self):
         import app.core.safeio as safeio
 

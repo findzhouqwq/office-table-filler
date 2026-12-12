@@ -163,6 +163,9 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None,
                         f"{name}：未识别到可填写的字段内容，已跳过。")
                     continue
                 row = build_row(fields)
+                if not any(clean_text(value) for value in row):
+                    result.issues.warning(f"{name}：字段未映射到目标列，已跳过。")
+                    continue
                 result.rows.append([clean_text(v) for v in row])
                 result.details.append(f"第{cursor}行 ← {name}")
             else:
@@ -228,14 +231,18 @@ def build_text_preview(request, should_stop=None) -> PreviewResult:
     total = 0
     # Resolve the plan once instead of once per row.
     build_row = row_writer_from_plan(plan, header_map, width)
-    for record in records:
-        if total % 200 == 0:
+    for index, record in enumerate(records):
+        if index % 200 == 0:
             raise_if_cancelled(should_stop)
         try:
             row = build_row(record)
         except AppError as exc:
             result.issues.error(str(exc))
             break
+        if not any(clean_text(value) for value in row):
+            # Execution skips blank rows; the preview must not count them as
+            # rows that will be written.  Mapping defaults still count.
+            continue
         total += 1
         # Keep validating every row, but only retain what the preview shows:
         # a 50k-row CSV must not build 50k preview rows in memory.

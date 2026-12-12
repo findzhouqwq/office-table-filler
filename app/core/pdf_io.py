@@ -64,7 +64,10 @@ def inspect_pdf(path: str) -> PdfInfo:
         raise DataError(f"无法打开 PDF：{exc}") from exc
     try:
         pages = document.page_count
-        text = "".join(page.get_text("text") for page in document)
+        try:
+            text = "".join(page.get_text("text") for page in document)
+        except Exception as exc:  # noqa: BLE001 - damaged page object
+            raise DataError(f"PDF 文本提取失败：{exc}") from exc
     finally:
         document.close()
     return PdfInfo(path=path, pages=pages, text_chars=len(text.strip()))
@@ -81,7 +84,10 @@ def extract_pdf_text(path: str, max_pages: int = 0) -> str:
         raise DataError(f"无法打开 PDF：{exc}") from exc
     try:
         limit = document.page_count if max_pages <= 0 else min(max_pages, document.page_count)
-        parts = [document[i].get_text("text") for i in range(limit)]
+        try:
+            parts = [document[i].get_text("text") for i in range(limit)]
+        except Exception as exc:  # noqa: BLE001 - damaged page object
+            raise DataError(f"PDF 文本提取失败：{exc}") from exc
     finally:
         document.close()
     return "\n".join(parts)
@@ -94,7 +100,10 @@ def render_pdf_pages(path: str, out_dir: str = "", dpi: int = 200,
     if not os.path.isfile(path):
         raise DataError(f"文件不存在：{path}")
     directory = out_dir or tempfile.mkdtemp(prefix="tablefiller-pdf-")
-    os.makedirs(directory, exist_ok=True)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        raise DataError(f"无法创建 PDF 渲染目录：{exc}") from exc
     try:
         document = fitz.open(path)
     except Exception as exc:
@@ -109,6 +118,8 @@ def render_pdf_pages(path: str, out_dir: str = "", dpi: int = 200,
             out = os.path.join(directory, f"page_{index + 1:03d}.png")
             pixmap.save(out)
             rendered.append(out)
+    except Exception as exc:  # noqa: BLE001 - disk full / damaged page
+        raise DataError(f"PDF 页面渲染失败：{exc}") from exc
     finally:
         document.close()
     return rendered
@@ -122,16 +133,24 @@ def expand_image_inputs(paths: list[str], max_pdf_pages: int = 0) -> tuple[list[
     """
     temp_dir = ""
     expanded: list[str] = []
-    for path in paths:
-        if not is_pdf(path):
-            expanded.append(path)
-            continue
-        _require()
-        if not temp_dir:
-            temp_dir = tempfile.mkdtemp(prefix="tablefiller-pdf-")
-        # One sub-directory per PDF keeps page file names from colliding.
-        sub_dir = tempfile.mkdtemp(dir=temp_dir)
-        expanded.extend(render_pdf_pages(path, out_dir=sub_dir, max_pages=max_pdf_pages))
+    try:
+        for path in paths:
+            if not is_pdf(path):
+                expanded.append(path)
+                continue
+            _require()
+            if not temp_dir:
+                temp_dir = tempfile.mkdtemp(prefix="tablefiller-pdf-")
+            # One sub-directory per PDF keeps page file names from colliding.
+            sub_dir = tempfile.mkdtemp(dir=temp_dir)
+            expanded.extend(render_pdf_pages(path, out_dir=sub_dir,
+                                             max_pages=max_pdf_pages))
+    except BaseException:
+        # A corrupt / password-protected PDF used to leave the rendered pages
+        # and their temp folders behind because the caller never receives
+        # *temp_dir* when this raises.
+        cleanup_temp_dir(temp_dir)
+        raise
     return expanded, temp_dir
 
 

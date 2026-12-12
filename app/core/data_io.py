@@ -40,24 +40,31 @@ class TableData:
         """
         seen: set[str] = set()
         duplicated: list[str] = []
-        for head in self.headers:
-            text = str(head).strip()
+        for index, head in enumerate(self.headers, start=1):
+            # Blank headers are already displayed as 列N, so they are not
+            # ambiguous and must not produce a "表头重复：。" warning.
+            text = str(head).strip() or f"列{index}"
             key = norm_header(text) or text
             if key in seen and text not in duplicated:
                 duplicated.append(text)
             seen.add(key)
         return duplicated
 
-    def record_keys(self) -> list[str]:
+    def record_keys(self, width: int = 0) -> list[str]:
         """Stable, unique keys for :meth:`as_records` — one per column.
 
         The first ``姓名`` keeps its name, later duplicates become ``姓名_2``,
         ``姓名_3``… so every column survives the conversion while existing
         mappings (which reference ``姓名``) keep working against the first one.
+
+        *width* lets a row that is wider than the header keep its extra cells
+        as ``列N`` instead of silently dropping them.
         """
         keys: list[str] = []
         used: set[str] = set()
-        for index, head in enumerate(self.headers, start=1):
+        count = max(len(self.headers), int(width or 0))
+        for index in range(1, count + 1):
+            head = self.headers[index - 1] if index <= len(self.headers) else f"列{index}"
             base = str(head).strip() or f"列{index}"
             key = base
             suffix = 2
@@ -69,7 +76,14 @@ class TableData:
         return keys
 
     def as_records(self) -> list[dict]:
-        keys = self.record_keys()
+        width = max((len(row) for row in self.rows), default=0)
+        keys = self.record_keys(width)
+        if width > len(self.headers):
+            message = (
+                f"有数据行的列数（{width}）多于表头（{len(self.headers)}），"
+                "多出的列已按“列N”保留。")
+            if message not in self.warnings:
+                self.warnings.append(message)
         duplicated = self.duplicate_headers()
         if duplicated:
             message = (
@@ -102,7 +116,12 @@ def load_delimited(path: str, encoding: str | None = None, delimiter: str | None
     delim = delimiter or detect_delimiter(text)
     # Hand the whole text to csv.reader: splitting on newlines first would cut
     # quoted cells that legitimately contain line breaks in two.
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    except csv.Error as exc:
+        # e.g. "field larger than field limit" for a >128 KB cell; surfacing a
+        # raw _csv.Error would show a traceback in the GUI.
+        raise DataError(f"CSV 解析失败：{exc}") from exc
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if not rows:
         raise DataError(f"文件没有可用的数据行：{path}")
@@ -110,8 +129,24 @@ def load_delimited(path: str, encoding: str | None = None, delimiter: str | None
         headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[0])]
         data = rows[1:]
     else:
+        if header_row > len(rows):
+            raise DataError(
+                f"表头行 {header_row} 超出文件范围（共 {len(rows)} 行）：{path}")
         headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[header_row - 1])]
         data = rows[header_row:]
+    # A data row can be wider than the header row (ragged CSV).  Without the
+    # padding the extra cells would be dropped when rows become records.
+    width = max([len(headers)] + [len(row) for row in data])
+    used = set(headers)
+    next_index = len(headers) + 1
+    while len(headers) < width:
+        name = f"列{next_index}"
+        while name in used:
+            next_index += 1
+            name = f"列{next_index}"
+        headers.append(name)
+        used.add(name)
+        next_index += 1
     return TableData(headers=headers, rows=[list(r) for r in data], source=path)
 
 
@@ -127,7 +162,12 @@ def load_json_table(path: str) -> TableData:
         # {"headers": [...], "rows": [[...]]} or {"name": "value", ...}
         if "rows" in data:
             raw_rows = data.get("rows") or []
-            headers = [str(h) for h in data.get("headers", [])]
+            if not isinstance(raw_rows, list):
+                raise DataError("JSON 中的 rows 必须是数组。")
+            raw_headers = data.get("headers", [])
+            if not isinstance(raw_headers, list):
+                raise DataError("JSON 中的 headers 必须是数组。")
+            headers = [str(h) for h in raw_headers]
             if not headers and raw_rows and all(isinstance(r, dict) for r in raw_rows):
                 for item in raw_rows:
                     for key in item:

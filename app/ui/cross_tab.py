@@ -252,7 +252,7 @@ class CrossTab(QWidget):
                 self.preview_table.setUpdatesEnabled(True)
         status = f"源数据：{len(self.records)} 行 / {len(self.headers)} 列。"
         if self._warnings:
-            status += " 注意：" + self._warnings[0]
+            status += " 注意：" + "；".join(self._warnings)
         self.status_label.setText(status)
 
     def _on_sources_failed(self, sequence: int, message: str) -> None:

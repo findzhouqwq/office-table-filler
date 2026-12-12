@@ -63,5 +63,88 @@ class PdfIoTests(unittest.TestCase):
         self.assertIn("Finance", joined)
 
 
+class PdfTempCleanupTests(unittest.TestCase):
+    """A failed PDF render must not leave its temp folders behind."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_pdf_fail_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_render_failure_cleans_up_temp_dirs(self):
+        created: list[str] = []
+        real_mkdtemp = pdf_io.tempfile.mkdtemp
+        original_available = pdf_io._HAS_FITZ
+        original_render = pdf_io.render_pdf_pages
+
+        def recording_mkdtemp(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            created.append(path)
+            return path
+
+        def failing_render(*args, **kwargs):
+            raise pdf_io.DataError("模拟 PDF 渲染失败")
+
+        pdf_io._HAS_FITZ = True
+        pdf_io.tempfile.mkdtemp = recording_mkdtemp
+        pdf_io.render_pdf_pages = failing_render
+        try:
+            with self.assertRaises(pdf_io.DataError):
+                pdf_io.expand_image_inputs([os.path.join(self.tmp, "broken.pdf")])
+        finally:
+            pdf_io._HAS_FITZ = original_available
+            pdf_io.tempfile.mkdtemp = real_mkdtemp
+            pdf_io.render_pdf_pages = original_render
+
+        self.assertTrue(created, "应至少创建过临时目录")
+        for path in created:
+            self.assertFalse(os.path.exists(path), f"临时目录未清理：{path}")
+
+    def test_render_disk_error_is_wrapped_as_data_error(self):
+        class FakePixmap:
+            def save(self, path):
+                raise OSError("磁盘空间不足")
+
+        class FakePage:
+            def get_pixmap(self, **kwargs):
+                return FakePixmap()
+
+        class FakeDocument:
+            page_count = 1
+            closed = False
+
+            def __getitem__(self, index):
+                return FakePage()
+
+            def close(self):
+                FakeDocument.closed = True
+
+        class FakeFitz:
+            @staticmethod
+            def open(path):
+                return FakeDocument()
+
+            @staticmethod
+            def Matrix(x, y):
+                return object()
+
+        original_fitz = pdf_io.fitz
+        original_available = pdf_io._HAS_FITZ
+        pdf_io.fitz = FakeFitz()
+        pdf_io._HAS_FITZ = True
+        fake_pdf = os.path.join(self.tmp, "x.pdf")
+        open(fake_pdf, "wb").close()
+        try:
+            with self.assertRaises(pdf_io.DataError):
+                pdf_io.render_pdf_pages(
+                    fake_pdf,
+                    out_dir=os.path.join(self.tmp, "pages"))
+        finally:
+            pdf_io.fitz = original_fitz
+            pdf_io._HAS_FITZ = original_available
+        self.assertTrue(FakeDocument.closed, "失败时也必须关闭 PDF")
+
+
 if __name__ == "__main__":
     unittest.main()

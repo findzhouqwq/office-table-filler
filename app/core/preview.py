@@ -14,7 +14,7 @@ from .errors import AppError, CancelledError
 from .filler import (default_plan, entries_for_target, merge_sources,
                      preview_image, raise_if_cancelled, row_writer_from_plan,
                      split_anchor, text_to_records)
-from .mapping import extract_fields, parse_labeled_lines
+from .mapping import duplicate_headers, extract_ocr_fields
 from .ocr import OcrEngine, get_ocr_engine
 from .utils import clean_text, norm_header
 from .validation import (ValidationResult, validate_cross_request,
@@ -83,20 +83,8 @@ def _make_headers(display: list[str], width: int) -> list[str]:
     return headers
 
 
-def _duplicate_headers(headers: list[str]) -> list[str]:
-    """Return display headers that appear more than once (normalised)."""
-    seen: set[str] = set()
-    duplicated: list[str] = []
-    for head in headers:
-        key = norm_header(head) or head
-        if key in seen and head not in duplicated:
-            duplicated.append(head)
-        seen.add(key)
-    return duplicated
-
-
 def _warn_duplicate_target(result: PreviewResult, display: list[str]) -> None:
-    duplicated = _duplicate_headers(display)
+    duplicated = duplicate_headers(display)
     if duplicated:
         result.issues.warning(
             f"目标表头重复：{'、'.join(duplicated)}。"
@@ -169,9 +157,11 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None,
             name = os.path.basename(path)
             if request.mode == "fields":
                 ocr_result = engine.recognize(path)
-                fields = extract_fields(ocr_result.text, request.extraction_rules)
-                if not fields and not request.extraction_rules:
-                    fields = parse_labeled_lines(ocr_result.text)
+                fields = extract_ocr_fields(ocr_result.text, request.extraction_rules)
+                if not any(clean_text(value) for value in fields.values()):
+                    result.issues.warning(
+                        f"{name}：未识别到可填写的字段内容，已跳过。")
+                    continue
                 row = build_row(fields)
                 result.rows.append([clean_text(v) for v in row])
                 result.details.append(f"第{cursor}行 ← {name}")

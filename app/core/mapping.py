@@ -94,6 +94,26 @@ def parse_labeled_lines(text: str) -> dict[str, str]:
     return result
 
 
+def extract_ocr_fields(text: str, rules: list[ExtractionRule]) -> dict[str, str]:
+    """Extract fields from OCR text using rules or labeled lines by default."""
+    fields = extract_fields(text, rules)
+    if not fields and not rules:
+        return parse_labeled_lines(text)
+    return fields
+
+
+def duplicate_headers(headers: list[str]) -> list[str]:
+    """Return display header names that repeat after normalisation."""
+    seen: set[str] = set()
+    duplicated: list[str] = []
+    for header in headers:
+        key = norm_header(header) or header
+        if key in seen and header not in duplicated:
+            duplicated.append(header)
+        seen.add(key)
+    return duplicated
+
+
 def auto_map_headers(source_headers: list[str], target_headers: list[str]) -> list[tuple[int, int]]:
     """Return ``(source_index, target_index)`` pairs with matching headers."""
     source_norm = {norm_header(h): i for i, h in enumerate(source_headers) if h}

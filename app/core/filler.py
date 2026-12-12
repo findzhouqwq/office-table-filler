@@ -20,7 +20,8 @@ from .ocr import OcrEngine, get_ocr_engine
 from .spreadsheet import OpenpyxlEngine, get_spreadsheet_engine
 from .table_detect import build_grid_from_ocr, cluster_words_to_grid
 from .utils import apply_transform, clean_text, norm_header
-from .mapping import extract_fields, parse_labeled_lines, resolve_column
+from .mapping import (duplicate_headers, extract_fields, extract_ocr_fields,
+                      parse_labeled_lines, resolve_column)
 from .data_io import TableData, load_table
 from . import pdf_io
 from .safeio import save_with_backup
@@ -120,7 +121,8 @@ def _append_start_row(engine: OpenpyxlEngine, sheet: str) -> int:
     return 1
 
 
-def _copy_to_output(src: str, output: str) -> str:
+def _copy_to_output(src: str, output: str,
+                    warnings: list[str] | None = None) -> str:
     """Copy the template to *output* atomically, backing up an old result."""
     if not output or os.path.abspath(output) == os.path.abspath(src):
         return src
@@ -128,7 +130,8 @@ def _copy_to_output(src: str, output: str) -> str:
     if directory and not os.path.isdir(directory):
         os.makedirs(directory, exist_ok=True)
     saved, _ = save_with_backup(
-        output, lambda tmp: shutil.copy2(src, tmp), backup=True)
+        output, lambda tmp: shutil.copy2(src, tmp), backup=True,
+        warnings=warnings)
     return saved
 
 
@@ -169,15 +172,7 @@ def _warn_duplicate_target_headers(engine, sheet: str, header_row: int,
     except AppError:
         return
     names = [clean_text(value) for value in (row[0] if row else [])]
-    seen: set[str] = set()
-    duplicated: list[str] = []
-    for name in names:
-        if not name:
-            continue
-        key = norm_header(name)
-        if key in seen and name not in duplicated:
-            duplicated.append(name)
-        seen.add(key)
+    duplicated = duplicate_headers([name for name in names if name])
     if duplicated:
         report.warn(
             f"目标表头重复：{'、'.join(duplicated)}。按表头名映射只会写入第一列，"
@@ -314,9 +309,11 @@ def fill_from_images(request: ImageFillRequest,
                 raise_if_cancelled(should_stop)
                 if request.mode == "fields":
                     result = engine_ocr.recognize(image_path)
-                    fields = extract_fields(result.text, request.extraction_rules)
-                    if not fields and not request.extraction_rules:
-                        fields = parse_labeled_lines(result.text)
+                    fields = extract_ocr_fields(result.text, request.extraction_rules)
+                    if not any(clean_text(value) for value in fields.values()):
+                        report.warn(
+                            f"{os.path.basename(image_path)}：未识别到可填写的字段内容，已跳过。")
+                        continue
                     row = build_row(fields)
                     engine.write_row(sheet, cursor_row, row)
                     report.add(FillRecord(
@@ -992,7 +989,7 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         try:
             if lower.endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
                 out = plan(target, 0, 1)
-                _copy_to_output(target, out)
+                _copy_to_output(target, out, report.warnings)
                 _apply_xlsx(target, out, entries, records, report,
                             sheet_name=request.sheet_for_target,
                             backup=os.path.abspath(out) == os.path.abspath(target),
@@ -1002,7 +999,7 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
                 for index, record in enumerate(used):
                     raise_if_cancelled(should_stop)
                     out = plan(target, index, len(used))
-                    _copy_to_output(target, out)
+                    _copy_to_output(target, out, report.warnings)
                     _apply_docx(target, out, entries, index, record, report,
                                 backup=os.path.abspath(out) == os.path.abspath(target),
                                 rows_key=rows_key)
@@ -1011,7 +1008,7 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
                 for index, record in enumerate(used):
                     raise_if_cancelled(should_stop)
                     out = plan(target, index, len(used))
-                    _copy_to_output(target, out)
+                    _copy_to_output(target, out, report.warnings)
                     _apply_pptx(target, out, entries, index, record, report,
                                 backup=os.path.abspath(out) == os.path.abspath(target))
             else:

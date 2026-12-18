@@ -29,6 +29,38 @@ SOURCE_EXTS = ["数据 / PDF 文件 (*.csv *.txt *.tsv *.json *.xlsx *.xlsm *.pd
 TARGET_EXTS = ["目标文件 (*.xlsx *.xlsm *.docx *.pptx)", "所有文件 (*.*)"]
 
 
+def describe_targets(paths: list[str]) -> str:
+    """Build the 「查看目标结构」 report (runs off the UI thread)."""
+    lines: list[str] = []
+    for path in paths:
+        lower = path.lower()
+        try:
+            if lower.endswith((".docx", ".docm")):
+                model = load_docx(path)
+                lines.append(f"{path}\n  Word 表格数：{model.table_count}")
+                for i, table in enumerate(model.tables[:10]):
+                    lines.append(f"    表{i}: {len(table)}行 × {len(table[0]) if table else 0}列")
+            elif lower.endswith((".pptx", ".pptm")):
+                model = load_pptx(path)
+                lines.append(f"{path}\n  PPT 页数：{len(model.slides)}")
+                for slide in model.slides:
+                    info = f"    第{slide.index + 1}页：表格{len(slide.tables)}个"
+                    if slide.tables:
+                        info += f"（{len(slide.tables[0])}行×{len(slide.tables[0][0])}列）"
+                    lines.append(info)
+            else:
+                from ..core.spreadsheet import open_for_reading
+                eng = open_for_reading(path)
+                try:
+                    names = eng.sheets()
+                finally:
+                    eng.close()
+                lines.append(f"{path}\n  工作表：{', '.join(names)}")
+        except Exception as exc:  # noqa: BLE001 - one bad file must not hide the rest
+            lines.append(f"{path}\n  读取失败：{exc}")
+    return "\n".join(lines)
+
+
 class CrossTab(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -76,8 +108,8 @@ class CrossTab(QWidget):
         fgrid.addWidget(self.source_list, 1)
         sbtns = QHBoxLayout()
         sbtns.addWidget(QPushButton("添加源文件…", self, clicked=lambda: self._add_sources()))
-        sbtns.addWidget(QPushButton("移除", self, clicked=lambda: self._remove(self.source_list)))
-        sbtns.addWidget(QPushButton("清空", self, clicked=lambda: self.source_list.clear()))
+        sbtns.addWidget(QPushButton("移除", self, clicked=lambda: self._remove_sources()))
+        sbtns.addWidget(QPushButton("清空", self, clicked=lambda: self._clear_sources()))
         sbtns.addStretch(1)
         fgrid.addLayout(sbtns)
         sopt = QHBoxLayout()
@@ -90,6 +122,11 @@ class CrossTab(QWidget):
         self.src_header_spin.setValue(1)
         sopt.addWidget(self.src_header_spin)
         fgrid.addLayout(sopt)
+        # A loaded preview must never keep describing files / settings that the
+        # user has already changed.  ``textEdited`` fires only for real typing,
+        # so applying a template (setText) does not wipe its own preview.
+        self.src_sheet_edit.textEdited.connect(self._on_source_settings_changed)
+        self.src_header_spin.valueChanged.connect(self._on_source_settings_changed)
         load_btn = ghost_button("载入并预览")
         load_btn.clicked.connect(self._load_sources)
         fgrid.addWidget(load_btn)
@@ -188,8 +225,46 @@ class CrossTab(QWidget):
 
     def _add_sources(self) -> None:
         files = pick_files(self, "选择源文件", SOURCE_EXTS, multi=True)
+        if not files:
+            return
         for path in files:
             self.source_list.addItem(QListWidgetItem(path))
+        self._invalidate_sources("源文件已更新，请点击「载入并预览」。")
+
+    def _remove_sources(self) -> None:
+        before = self.source_list.count()
+        self._remove(self.source_list)
+        if self.source_list.count() != before:
+            self._invalidate_sources("源文件已更新，请点击「载入并预览」。")
+
+    def _clear_sources(self) -> None:
+        if not self.source_list.count():
+            return
+        self.source_list.clear()
+        self._reset_sources()
+        self.status_label.setText("已清空源文件，请重新添加并载入。")
+
+    def _on_source_settings_changed(self) -> None:
+        self._invalidate_sources("源工作表或表头行已变更，请点击「载入并预览」。")
+
+    def _reset_sources(self) -> None:
+        """Drop the loaded table so the preview matches the current file list."""
+        # Bumping the sequence discards any load that is still in flight.
+        self._load_seq += 1
+        self.headers = []
+        self.records = []
+        self._preview_rows = []
+        self._warnings = []
+        self.preview_table.clear()
+        self.preview_table.setRowCount(0)
+        self.preview_table.setColumnCount(0)
+
+    def _invalidate_sources(self, message: str = "") -> None:
+        if not self.source_list.count() and not (self.headers or self.records):
+            return
+        self._reset_sources()
+        if message:
+            self.status_label.setText(message)
 
     def _add_targets(self) -> None:
         files = pick_files(self, "选择目标文件", TARGET_EXTS, multi=True)
@@ -206,12 +281,10 @@ class CrossTab(QWidget):
         if not paths:
             show_error(self, "缺少源", "请先添加源文件。")
             return
-        self._load_seq += 1
+        # Clear immediately: while a slow file is being read the old preview
+        # must not look like it belongs to the new file list.
+        self._reset_sources()
         sequence = self._load_seq
-        self.headers = []
-        self.records = []
-        self._preview_rows = []
-        self._warnings = []
         self.status_label.setText(f"正在读取 {len(paths)} 个源文件…")
         sheet = self.src_sheet_edit.text().strip()
         header_row = max(1, self.src_header_spin.value())
@@ -224,6 +297,7 @@ class CrossTab(QWidget):
             on_done=lambda table: self._on_sources_loaded(sequence, table),
             on_fail=lambda message: self._on_sources_failed(sequence, message),
             on_cancelled=lambda: None,
+            on_finished=self._on_load_finished,
         )
         if worker is None:
             self._pending_reload = True
@@ -237,6 +311,8 @@ class CrossTab(QWidget):
         self._preview_rows = [list(row) for row in table.rows[:200]]
         self._warnings = list(table.warnings)
         self.preview_table.clear()
+        self.preview_table.setRowCount(0)
+        self.preview_table.setColumnCount(0)
         if self.headers:
             self.preview_table.setRowCount(len(self._preview_rows))
             self.preview_table.setColumnCount(len(self.headers))
@@ -263,35 +339,34 @@ class CrossTab(QWidget):
 
     def _inspect_targets(self) -> None:
         paths = [self.target_list.item(i).text() for i in range(self.target_list.count())]
-        lines: list[str] = []
-        for path in paths:
-            lower = path.lower()
-            try:
-                if lower.endswith((".docx", ".docm")):
-                    model = load_docx(path)
-                    lines.append(f"{path}\n  Word 表格数：{model.table_count}")
-                    for i, table in enumerate(model.tables[:10]):
-                        lines.append(f"    表{i}: {len(table)}行 × {len(table[0]) if table else 0}列")
-                elif lower.endswith((".pptx", ".pptm")):
-                    model = load_pptx(path)
-                    lines.append(f"{path}\n  PPT 页数：{len(model.slides)}")
-                    for slide in model.slides:
-                        info = f"    第{slide.index + 1}页：表格{len(slide.tables)}个"
-                        if slide.tables:
-                            info += f"（{len(slide.tables[0])}行×{len(slide.tables[0][0])}列）"
-                        lines.append(info)
-                else:
-                    from ..core.spreadsheet import open_for_reading
-                    eng = open_for_reading(path)
-                    try:
-                        names = eng.sheets()
-                    finally:
-                        eng.close()
-                    lines.append(f"{path}\n  工作表：{', '.join(names)}")
-            except Exception as exc:
-                lines.append(f"{path}\n  读取失败：{exc}")
-        self.info_edit.setPlainText("\n".join(lines))
+        if not paths:
+            self.info_edit.setPlainText("请先添加目标文件。")
+            self.report_card.set_expanded(True)
+            return
+        if running_workers(self):
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+            return
+        # Reading Word / PowerPoint / Excel structure can take a while on large
+        # files, so it runs in the shared worker instead of freezing the window.
+        self._set_busy(True)
+        self.status_label.setText("正在读取目标结构…")
+        worker = start_worker(
+            self,
+            lambda progress=None, should_stop=lambda: False: describe_targets(paths),
+            on_done=self._on_inspect_done, on_fail=self._on_inspect_failed,
+            on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
+        if worker is None:
+            self._set_busy(False)
+            self.status_label.setText("上一个任务还在运行，请稍候…")
+
+    def _on_inspect_done(self, text: str) -> None:
+        self.info_edit.setPlainText(text)
         self.report_card.set_expanded(True)
+        self.status_label.setText("已读取目标文件结构。")
+
+    def _on_inspect_failed(self, message: str) -> None:
+        self.status_label.setText("读取目标结构失败。")
+        show_error(self, "读取目标结构失败", message)
 
     def _build_request(self) -> CrossFillRequest | None:
         sources = [self.source_list.item(i).text() for i in range(self.source_list.count())]
@@ -389,9 +464,18 @@ class CrossTab(QWidget):
 
     def _on_worker_finished(self) -> None:
         self._set_busy(False)
+        self._drain_pending()
+
+    def _on_load_finished(self) -> None:
+        # A 「载入并预览」 clicked while another load was running must still run
+        # afterwards, otherwise the newly added files are silently ignored.
+        self._drain_pending()
+
+    def _drain_pending(self) -> None:
         if self._pending_reload:
             self._pending_reload = False
-            QTimer.singleShot(0, self._load_sources)
+            if self.source_list.count():
+                QTimer.singleShot(0, self._load_sources)
             return
         if self._pending_run:
             self._pending_run = False
@@ -425,6 +509,7 @@ class CrossTab(QWidget):
         self.batch_box.setChecked(bool(data.get("batch_by_row", True)))
         self.mapping_table.load(
             [MappingEntry.from_dict(item) for item in data.get("mappings", [])])
+        self._reset_sources()
         if self.source_list.count():
             self._load_sources()
 

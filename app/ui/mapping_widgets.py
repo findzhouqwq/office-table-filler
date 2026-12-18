@@ -210,7 +210,7 @@ class TargetTable(_BaseTable):
             combo = QComboBox()
             combo.addItems(self.KINDS)
             combo.setCurrentText(entry.target.kind)
-            combo.currentTextChanged.connect(lambda _: self._emit())
+            combo.currentTextChanged.connect(self._on_kind_changed)
             self.setCellWidget(row, 1, combo)
             self._text(row, 2, entry.target.file)
             spec = _spec_for(entry.target)
@@ -253,8 +253,25 @@ class TargetTable(_BaseTable):
         spec = self._value(row, self.SPEC_COLUMN)
         desc = describe_target(kind, spec)
         item = self.item(row, self.DESCRIBE_COLUMN)
-        if item:
+        if item is not None:
             item.setText(desc)
+        else:
+            # Rows created with 「添加映射」 have no description cell yet, so the
+            # computed location used to stay blank forever.
+            self._text(row, self.DESCRIBE_COLUMN, desc)
+
+    def _refresh_descriptions(self) -> None:
+        """Recompute every 「实际位置」 cell (kind changed, row added, …)."""
+        self.blockSignals(True)
+        try:
+            for row in range(self.rowCount()):
+                self._refresh_describe(row)
+        finally:
+            self.blockSignals(False)
+        self._emit()
+
+    def _on_kind_changed(self, _text: str) -> None:
+        self._refresh_descriptions()
 
     def _on_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == self.SPEC_COLUMN:
@@ -275,14 +292,13 @@ class TargetTable(_BaseTable):
         self.insertRow(self.rowCount())
         combo = QComboBox()
         combo.addItems(self.KINDS)
-        combo.currentTextChanged.connect(lambda _: self._emit())
+        combo.currentTextChanged.connect(self._on_kind_changed)
         self.setCellWidget(self.rowCount() - 1, 1, combo)
         tf = QComboBox()
         tf.addItems(self.TRANSFORMS)
         tf.currentTextChanged.connect(lambda _: self._emit())
         self.setCellWidget(self.rowCount() - 1, 5, tf)
-        self._refresh_describe(self.rowCount() - 1)
-        self._emit()
+        self._refresh_descriptions()
 
     def remove_row(self, row: int) -> None:
         if 0 <= row < self.rowCount():

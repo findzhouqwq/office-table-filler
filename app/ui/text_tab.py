@@ -41,6 +41,7 @@ class TextTab(QWidget):
         self._warnings: list[str] = []
         self._pending_run = False
         self._pending_reload = False
+        self._target_loading = False
         self._build()
 
     def _build(self) -> None:
@@ -89,6 +90,21 @@ class TextTab(QWidget):
         row4.addStretch(1)
         tgrid.addLayout(row4)
         root.addWidget(target)
+
+        # Keeping the target headers in sync with the chosen sheet / header row
+        # is what makes 「按同名表头自动生成」 and the side panel's 「读取表头」
+        # agree with the row the fill will actually use.  Debounced so holding
+        # the spin arrow does not re-open the workbook on every step.
+        self._header_timer = QTimer(self)
+        self._header_timer.setSingleShot(True)
+        self._header_timer.setInterval(250)
+        self._header_timer.timeout.connect(self._refresh_target_headers)
+        self.sheet_combo.currentIndexChanged.connect(self._schedule_header_refresh)
+        self.header_spin.valueChanged.connect(self._schedule_header_refresh)
+        # 追加 and 清空 contradict each other; the filler silently prefers 清空,
+        # so the GUI must not let both be checked at once.
+        self.append_box.toggled.connect(self._on_append_toggled)
+        self.clear_box.toggled.connect(self._on_clear_toggled)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -197,24 +213,56 @@ class TextTab(QWidget):
         eng = None
         # Clear first so a failed load cannot leave a sheet name from another
         # workbook selected in the combo.
-        self.sheet_combo.clear()
-        self.target_header_edit.clear()
+        self._target_loading = True
+        try:
+            self.sheet_combo.clear()
+            self.target_header_edit.clear()
+            eng = open_for_reading(path)
+            self.sheet_combo.addItems(eng.sheets())
+        except Exception as exc:
+            show_error(self, "无法读取表格", str(exc))
+            return
+        finally:
+            if eng is not None:
+                eng.close()
+            self._target_loading = False
+        self._refresh_target_headers(path)
+
+    def _schedule_header_refresh(self, *_args) -> None:
+        if self._target_loading:
+            return
+        self._header_timer.start()
+
+    def _refresh_target_headers(self, path: str | None = None) -> None:
+        """Re-read the header row shown in 「目标表头」 for the current sheet."""
+        from ..core.spreadsheet import open_for_reading
+
+        path = (path if path is not None else self.target_edit.text()).strip()
+        sheet = self.sheet_combo.currentText()
+        if not path or not sheet:
+            return
+        eng = None
         try:
             eng = open_for_reading(path)
-            names = eng.sheets()
-            self.sheet_combo.addItems(names)
-            sheet = self.sheet_combo.currentText()
             _, max_col = eng.dims(sheet)
             header_row = max(1, self.header_spin.value())
             row = eng.read_block(sheet, header_row, 1, header_row, max_col)
             headers = [value for value in (
                 clean_text(cell) for cell in (row[0] if row else [])) if value]
             self.target_header_edit.setPlainText("、".join(headers))
-        except Exception as exc:
-            show_error(self, "无法读取表格", str(exc))
+        except Exception:  # noqa: BLE001 - headers are only a helper for mapping
+            self.target_header_edit.clear()
         finally:
             if eng is not None:
                 eng.close()
+
+    def _on_append_toggled(self, checked: bool) -> None:
+        if checked:
+            self.clear_box.setChecked(False)
+
+    def _on_clear_toggled(self, checked: bool) -> None:
+        if checked:
+            self.append_box.setChecked(False)
 
     def _pick_output(self) -> None:
         path = save_file(self, "另存为")
@@ -252,6 +300,9 @@ class TextTab(QWidget):
             self._render_preview()
             self.status_label.setText("未导入文件，可以粘贴文本填表。")
             return
+        # Drop the previous preview right away: a slow load must not keep
+        # showing rows from files the user already removed.
+        self._render_preview()
         # Reading many / large source files used to block the UI thread for the
         # whole import.  It now runs in the shared Worker and the result is
         # dropped if another import superseded it meanwhile.
@@ -263,6 +314,7 @@ class TextTab(QWidget):
             on_done=lambda table: self._on_sources_loaded(sequence, table, len(paths)),
             on_fail=lambda message: self._on_sources_failed(sequence, message),
             on_cancelled=lambda: None,
+            on_finished=self._on_load_finished,
         )
         if worker is None:
             # Another task is running; reload once it finishes so newly added
@@ -416,6 +468,15 @@ class TextTab(QWidget):
 
     def _on_worker_finished(self) -> None:
         self._set_busy(False)
+        self._drain_pending()
+
+    def _on_load_finished(self) -> None:
+        # A source load that was requested while another one was running is
+        # queued in ``_pending_reload``; without this hook it was never applied
+        # and the table stayed empty.
+        self._drain_pending()
+
+    def _drain_pending(self) -> None:
         if self._pending_reload:
             self._pending_reload = False
             QTimer.singleShot(0, self._load_sources)

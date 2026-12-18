@@ -173,6 +173,10 @@ class MainWindow(QMainWindow):
             tab._pick_target()
         elif isinstance(tab, TextTab):
             tab._pick_target()
+        elif isinstance(tab, CrossTab):
+            # Cross-file filling uses several target files; the menu item used
+            # to be a silent no-op on this page.
+            tab._add_targets()
 
     # -- side panel --------------------------------------------------------
     def _ensure_side_panel(self) -> SidePanel:

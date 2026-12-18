@@ -25,6 +25,16 @@ def wait_for_worker(tab, timeout=10.0):
     return getattr(tab, "worker", None) is None
 
 
+def wait_until(predicate, timeout=10.0):
+    """Pump Qt events until *predicate* is true (timers included)."""
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    QApplication.processEvents()
+    return predicate()
+
+
 class GuiSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -424,6 +434,354 @@ class WorkerLifecycleTests(unittest.TestCase):
             self.assertFalse(event.isAccepted())
         finally:
             tab.on_before_close = original
+            win.close()
+
+
+class UiInteractionRegressionTests(unittest.TestCase):
+    """Regressions for interaction bugs found while auditing the UI layer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv)
+
+    # -- text tab ----------------------------------------------------------
+    def test_text_tab_queues_a_second_source_load(self):
+        """Adding files while a load runs must still be applied afterwards."""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import app.ui.text_tab as text_tab_module
+        from app.ui.text_tab import TextTab
+
+        real_merge = text_tab_module.merge_sources
+
+        def slow_merge(*args, **kwargs):
+            time.sleep(0.3)
+            return real_merge(*args, **kwargs)
+
+        text_tab_module.merge_sources = slow_merge
+        tab = TextTab()
+        try:
+            with TemporaryDirectory() as directory:
+                first = Path(directory) / "first.csv"
+                second = Path(directory) / "second.csv"
+                first.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+                second.write_text("姓名,部门\n李四,财务\n", encoding="utf-8-sig")
+
+                tab.source_list.addItem(str(first))
+                tab._load_sources()
+                # The first worker is still sleeping, so this call is queued.
+                tab.source_list.addItem(str(second))
+                tab._load_sources()
+                self.assertTrue(tab._pending_reload)
+
+                self.assertTrue(wait_until(
+                    lambda: tab.worker is None and not tab._pending_reload
+                    and len(tab.records) == 2))
+                self.assertEqual(tab.headers, ["姓名", "工号", "部门"])
+                self.assertEqual([row["姓名"] for row in tab.records],
+                                 ["张三", "李四"])
+                self.assertEqual(tab.preview_table.rowCount(), 2)
+        finally:
+            text_tab_module.merge_sources = real_merge
+            tab.close()
+
+    def test_text_tab_refreshes_target_headers_when_row_or_sheet_changes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "S1"
+            sheet.append(["标题行"])
+            sheet.append(["姓名", "工号"])
+            second = workbook.create_sheet("S2")
+            second.append(["部门", "电话"])
+            workbook.save(path)
+
+            tab = TextTab()
+            try:
+                tab.target_edit.setText(str(path))
+                tab._load_target(str(path))
+                self.assertEqual(tab.target_header_edit.toPlainText(), "标题行")
+
+                tab.header_spin.setValue(2)
+                self.assertTrue(wait_until(
+                    lambda: "姓名" in tab.target_header_edit.toPlainText()))
+                self.assertEqual(tab.target_header_edit.toPlainText(), "姓名、工号")
+
+                tab.header_spin.setValue(1)
+                self.assertTrue(wait_until(
+                    lambda: tab.target_header_edit.toPlainText() == "标题行"))
+                tab.sheet_combo.setCurrentIndex(1)
+                self.assertTrue(wait_until(
+                    lambda: "部门" in tab.target_header_edit.toPlainText()))
+                self.assertEqual(tab.target_header_edit.toPlainText(), "部门、电话")
+            finally:
+                tab.close()
+
+    def test_append_and_clear_options_are_mutually_exclusive(self):
+        from app.ui.image_tab import ImageTab
+        from app.ui.text_tab import TextTab
+
+        for factory in (TextTab, ImageTab):
+            tab = factory()
+            try:
+                self.assertTrue(tab.append_box.isChecked())
+                tab.clear_box.setChecked(True)
+                self.assertFalse(tab.append_box.isChecked())
+                tab.append_box.setChecked(True)
+                self.assertFalse(tab.clear_box.isChecked())
+            finally:
+                tab.close()
+
+    # -- image tab ---------------------------------------------------------
+    def test_image_tab_clearing_images_drops_the_preview(self):
+        from app.ui.image_tab import ImageTab
+
+        tab = ImageTab()
+        try:
+            tab.image_list.addItem("invoice.png")
+            tab._render_preview({"matrix": [["张三", "E001"]]})
+            self.assertEqual(tab.preview_table.rowCount(), 1)
+
+            tab._clear_images()
+            self.assertEqual(tab.image_list.count(), 0)
+            self.assertEqual(tab.preview_table.rowCount(), 0)
+            self.assertEqual(tab.preview_table.columnCount(), 0)
+        finally:
+            tab.close()
+
+    def test_image_tab_removing_an_image_drops_the_preview(self):
+        from app.ui.image_tab import ImageTab
+
+        tab = ImageTab()
+        try:
+            tab.image_list.addItem("invoice.png")
+            tab._render_preview({"matrix": [["张三", "E001"]]})
+            tab.image_list.item(0).setSelected(True)
+            tab._remove_selected()
+            self.assertEqual(tab.image_list.count(), 0)
+            self.assertEqual(tab.preview_table.rowCount(), 0)
+        finally:
+            tab.close()
+
+    def test_image_tab_discards_a_preview_for_a_removed_image(self):
+        import app.ui.image_tab as image_tab_module
+        from app.ui.image_tab import ImageTab
+
+        real_preview = image_tab_module.preview_image
+
+        def slow_preview(path, *args, **kwargs):
+            time.sleep(0.3)
+            return {"path": path, "engine": "测试", "words": [], "rows": 1,
+                    "cols": 1, "matrix": [["张三"]], "elapsed": 0.1}
+
+        image_tab_module.preview_image = slow_preview
+        tab = ImageTab()
+        try:
+            tab.image_list.addItem("invoice.png")
+            tab._preview()
+            # The user clears the list while OCR is still running.
+            tab._clear_images()
+            self.assertTrue(wait_until(lambda: tab.worker is None))
+            self.assertEqual(tab.preview_table.rowCount(), 0)
+            self.assertEqual(tab.preview_table.columnCount(), 0)
+        finally:
+            image_tab_module.preview_image = real_preview
+            tab.close()
+
+    def test_image_tab_mode_change_drops_the_preview(self):
+        from app.ui.image_tab import ImageTab
+
+        tab = ImageTab()
+        try:
+            tab.image_list.addItem("invoice.png")
+            tab._render_preview({"matrix": [["张三", "E001"]]})
+            self.assertEqual(tab.preview_table.rowCount(), 1)
+            tab.mode_combo.setCurrentIndex(1)
+            self.assertEqual(tab.preview_table.rowCount(), 0)
+            self.assertTrue(tab.detail_tabs.isTabEnabled(1))
+            tab.mode_combo.setCurrentIndex(0)
+            self.assertFalse(tab.detail_tabs.isTabEnabled(1))
+        finally:
+            tab.close()
+
+    def test_image_tab_refresh_keeps_the_selected_engine(self):
+        import app.ui.image_tab as image_tab_module
+        from app.ui.image_tab import ImageTab
+
+        original = image_tab_module.ocr_module.available_engines
+        image_tab_module.ocr_module.available_engines = (
+            lambda: ["rapidocr", "tesseract"])
+        tab = ImageTab()
+        try:
+            tab.engine_combo.setCurrentText("tesseract")
+            tab.refresh_engines()
+            self.assertEqual(tab.engine_combo.currentText(), "tesseract")
+            self.assertEqual(tab._engine_preference(), "tesseract")
+
+            tab.engine_combo.setCurrentText("自动")
+            self.assertEqual(tab._engine_preference(), "auto")
+        finally:
+            tab.close()
+            image_tab_module.ocr_module.available_engines = original
+
+    # -- cross tab ---------------------------------------------------------
+    def test_cross_tab_clearing_sources_drops_the_preview(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from app.ui.cross_tab import CrossTab
+
+        cross = CrossTab()
+        try:
+            with TemporaryDirectory() as directory:
+                source = Path(directory) / "source.csv"
+                source.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+                cross.source_list.addItem(str(source))
+                cross._load_sources()
+                self.assertTrue(wait_until(lambda: bool(cross.records)))
+                self.assertEqual(cross.preview_table.rowCount(), 1)
+
+                cross._clear_sources()
+                self.assertEqual(cross.source_list.count(), 0)
+                self.assertEqual(cross.headers, [])
+                self.assertEqual(cross.records, [])
+                self.assertEqual(cross.preview_table.rowCount(), 0)
+                self.assertEqual(cross.preview_table.columnCount(), 0)
+        finally:
+            cross.close()
+
+    def test_cross_tab_source_setting_change_invalidates_preview(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from app.ui.cross_tab import CrossTab
+
+        cross = CrossTab()
+        try:
+            with TemporaryDirectory() as directory:
+                source = Path(directory) / "source.csv"
+                source.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+                cross.source_list.addItem(str(source))
+                cross._load_sources()
+                self.assertTrue(wait_until(lambda: bool(cross.records)))
+
+                cross.src_header_spin.setValue(2)
+                self.assertEqual(cross.records, [])
+                self.assertEqual(cross.preview_table.rowCount(), 0)
+                self.assertIn("载入并预览", cross.status_label.text())
+        finally:
+            cross.close()
+
+    def test_cross_tab_queues_a_second_source_load(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import app.ui.cross_tab as cross_tab_module
+        from app.ui.cross_tab import CrossTab
+
+        real_merge = cross_tab_module.merge_sources
+
+        def slow_merge(*args, **kwargs):
+            time.sleep(0.3)
+            return real_merge(*args, **kwargs)
+
+        cross_tab_module.merge_sources = slow_merge
+        cross = CrossTab()
+        try:
+            with TemporaryDirectory() as directory:
+                first = Path(directory) / "first.csv"
+                second = Path(directory) / "second.csv"
+                first.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+                second.write_text("姓名,部门\n李四,财务\n", encoding="utf-8-sig")
+
+                cross.source_list.addItem(str(first))
+                cross._load_sources()
+                cross.source_list.addItem(str(second))
+                cross._load_sources()
+                self.assertTrue(cross._pending_reload)
+
+                self.assertTrue(wait_until(
+                    lambda: cross.worker is None and not cross._pending_reload
+                    and len(cross.records) == 2))
+                self.assertEqual(cross.headers, ["姓名", "工号", "部门"])
+                self.assertEqual(cross.preview_table.rowCount(), 2)
+        finally:
+            cross_tab_module.merge_sources = real_merge
+            cross.close()
+
+    def test_cross_tab_inspects_targets_in_the_background(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        from app.ui.cross_tab import CrossTab
+
+        cross = CrossTab()
+        try:
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "target.xlsx"
+                workbook = Workbook()
+                workbook.active.title = "数据"
+                workbook.save(path)
+
+                cross.target_list.addItem(str(path))
+                cross._inspect_targets()
+                self.assertTrue(wait_until(
+                    lambda: cross.worker is None
+                    and "工作表" in cross.info_edit.toPlainText()))
+                self.assertIn("数据", cross.info_edit.toPlainText())
+        finally:
+            cross.close()
+
+    # -- mapping widgets / main window ------------------------------------
+    def test_target_table_describes_new_rows_and_kind_changes(self):
+        from PySide6.QtWidgets import QTableWidgetItem
+
+        from app.ui.mapping_widgets import TargetTable
+
+        table = TargetTable()
+        try:
+            table.add_row()
+            describe = table.item(0, table.DESCRIBE_COLUMN)
+            self.assertIsNotNone(describe)
+            self.assertIn("位置参数", describe.text())
+
+            table.setItem(0, table.SPEC_COLUMN, QTableWidgetItem("Sheet1!B2"))
+            self.assertEqual(
+                table.item(0, table.DESCRIBE_COLUMN).text(), "Sheet1!B2")
+
+            combo = table.cellWidget(0, 1)
+            combo.setCurrentText("docx_table_cell")
+            self.assertIn("无效", table.item(0, table.DESCRIBE_COLUMN).text())
+        finally:
+            table.close()
+
+    def test_open_target_menu_adds_cross_file_targets(self):
+        from app.ui.main_window import MainWindow
+
+        win = MainWindow()
+        try:
+            win.tabs.setCurrentIndex(2)
+            cross = win.tabs.widget(2)
+            calls = []
+            original = cross._add_targets
+            cross._add_targets = lambda: calls.append(True)
+            try:
+                win._open_target()
+            finally:
+                cross._add_targets = original
+            self.assertEqual(calls, [True])
+        finally:
             win.close()
 
 

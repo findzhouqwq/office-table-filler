@@ -38,6 +38,7 @@ class ImageTab(QWidget):
         self.worker: Worker | None = None
         self._workers: list[Worker] = []
         self._pending_run = False
+        self._preview_seq = 0
         self._build()
 
     # -- UI -----------------------------------------------------------------
@@ -70,7 +71,7 @@ class ImageTab(QWidget):
         row2.addWidget(self.sheet_combo, 2)
         row2.addWidget(QLabel("表头行"))
         self.header_spin = QSpinBox()
-        self.header_spin.setRange(0, 200)
+        self.header_spin.setRange(1, 200)
         self.header_spin.setValue(1)
         row2.addWidget(self.header_spin)
         row2.addWidget(QLabel("写入位置"))
@@ -93,6 +94,10 @@ class ImageTab(QWidget):
         row4.addWidget(self.clear_box)
         row4.addStretch(1)
         tgrid.addLayout(row4)
+        # 追加 and 清空 contradict each other; the filler silently prefers 清空,
+        # so the GUI must not let both be checked at once.
+        self.append_box.toggled.connect(self._on_append_toggled)
+        self.clear_box.toggled.connect(self._on_clear_toggled)
         top.addWidget(target, 3)
 
         settings = Card("识别设置")
@@ -111,7 +116,7 @@ class ImageTab(QWidget):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["表格网格识别（整张图片是一个表格）",
                                   "字段提取（每张图片填一行）"])
-        self.mode_combo.currentIndexChanged.connect(self._toggle_mode)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         mrow.addWidget(self.mode_combo, 1)
         sgrid.addLayout(mrow)
         sgrid.addWidget(hint_label("网格识别依赖图片中的表格线；照片建议先裁正。"))
@@ -139,7 +144,7 @@ class ImageTab(QWidget):
         self.remove_btn = QPushButton("移除")
         self.remove_btn.clicked.connect(lambda: self._remove_selected())
         self.clear_btn = QPushButton("清空")
-        self.clear_btn.clicked.connect(self.image_list.clear)
+        self.clear_btn.clicked.connect(self._clear_images)
         self.preview_btn = ghost_button("预览识别")
         self.preview_btn.clicked.connect(self._preview)
         btns.addWidget(self.add_btn)
@@ -233,12 +238,38 @@ class ImageTab(QWidget):
 
     # -- helpers ------------------------------------------------------------
     def refresh_engines(self) -> None:
+        current = self.engine_combo.currentText()
         available = ocr_module.available_engines()
         self.engine_combo.clear()
         self.engine_combo.addItems(["自动"])
         self.engine_combo.addItems(available if available else ["（无可用引擎）"])
+        # Keep the engine the user picked instead of silently resetting it to
+        # 自动 every time this runs (e.g. after clicking 刷新).
+        if current and current != "自动":
+            index = self.engine_combo.findText(current)
+            if index >= 0:
+                self.engine_combo.setCurrentIndex(index)
         if not available:
-            self.status_label.setText("未检测到 OCR 引擎，请在“识别引擎”中安装 rapidocr。")
+            self.status_label.setText(
+                "未检测到 OCR 引擎，请安装 rapidocr-onnxruntime 后点「刷新」。")
+
+    def _engine_preference(self) -> str:
+        """Return the OCR preference understood by ``get_ocr_engine``."""
+        text = self.engine_combo.currentText().strip()
+        return "auto" if text in ("", "自动", "（无可用引擎）") else text
+
+    def _on_append_toggled(self, checked: bool) -> None:
+        if checked:
+            self.clear_box.setChecked(False)
+
+    def _on_clear_toggled(self, checked: bool) -> None:
+        if checked:
+            self.append_box.setChecked(False)
+
+    def _on_mode_changed(self, _index: int) -> None:
+        self._toggle_mode()
+        # A grid preview would misrepresent a fields run (and vice versa).
+        self._reset_preview("填写方式已切换，请重新预览识别。")
 
     def _toggle_mode(self) -> None:
         grid_mode = self.mode_combo.currentIndex() == 0
@@ -286,13 +317,35 @@ class ImageTab(QWidget):
 
     def _add_images(self) -> None:
         files = pick_files(self, "选择图片", IMAGE_EXTS, multi=True)
+        if not files:
+            return
         for path in files:
             item = QListWidgetItem(path)
             self.image_list.addItem(item)
+        self._reset_preview("已添加图片，请点「预览识别」。")
 
     def _remove_selected(self) -> None:
-        for item in self.image_list.selectedItems():
+        selected = self.image_list.selectedItems()
+        for item in selected:
             self.image_list.takeItem(self.image_list.row(item))
+        if selected:
+            self._reset_preview("已移除图片，请重新预览识别。")
+
+    def _clear_images(self) -> None:
+        if not self.image_list.count():
+            return
+        self.image_list.clear()
+        self._reset_preview("已清空图片列表。")
+
+    def _reset_preview(self, status: str = "") -> None:
+        """Clear the OCR preview so it cannot describe a removed image."""
+        # Bumping the sequence drops a preview that is still being recognised.
+        self._preview_seq += 1
+        self.preview_table.clear()
+        self.preview_table.setRowCount(0)
+        self.preview_table.setColumnCount(0)
+        if status:
+            self.status_label.setText(status)
 
     def _images(self) -> list[str]:
         return [self.image_list.item(i).text()
@@ -310,13 +363,14 @@ class ImageTab(QWidget):
             return
         path = items[0].text()
         self.status_label.setText(f"正在识别 {path} …")
-        engine_pref = self.engine_combo.currentText()
-        if engine_pref == "自动":
-            engine_pref = "auto"
+        engine_pref = self._engine_preference()
+        self._preview_seq += 1
+        sequence = self._preview_seq
         self._preview_btn_busy(True)
         worker = start_worker(
             self, lambda progress=None, should_stop=None: preview_image(path, None, engine_pref),
-            on_done=self._on_preview, on_fail=self._on_fail,
+            on_done=lambda data: self._on_preview(sequence, data),
+            on_fail=self._on_fail,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
             self._preview_btn_busy(False)
@@ -325,7 +379,9 @@ class ImageTab(QWidget):
     def _preview_btn_busy(self, busy: bool) -> None:
         self.preview_btn.setEnabled(not busy)
 
-    def _on_preview(self, data: dict) -> None:
+    def _on_preview(self, sequence: int, data: dict) -> None:
+        if sequence != self._preview_seq:
+            return
         self.status_label.setText(
             f"识别完成：{data['engine']}，{len(data['words'])} 个词，"
             f"{data['rows']}行 × {data['cols']}列，耗时 {data['elapsed']:.2f}s")
@@ -391,7 +447,7 @@ class ImageTab(QWidget):
             append=self.append_box.isChecked(),
             clear_sheet=self.clear_box.isChecked(),
             header_row=max(1, self.header_spin.value()),
-            ocr_engine=self.engine_combo.currentText(),
+            ocr_engine=self._engine_preference(),
             extraction_rules=rules,
             column_plan=plan,
         )
@@ -486,6 +542,7 @@ class ImageTab(QWidget):
         self.image_list.clear()
         for path in data.get("images") or []:
             self.image_list.addItem(QListWidgetItem(path))
+        self._reset_preview()
         target = data.get("target_path") or ""
         if target:
             self.target_edit.setText(target)

@@ -362,10 +362,12 @@ class ImageTab(QWidget):
             self.status_label.setText("上一个任务还在运行，请稍候…")
             return
         path = items[0].text()
-        self.status_label.setText(f"正在识别 {path} …")
         engine_pref = self._engine_preference()
+        # Drop the previous image's matrix while the new OCR run is running.
+        self._reset_preview()
         self._preview_seq += 1
         sequence = self._preview_seq
+        self.status_label.setText(f"正在识别 {path} …")
         self._preview_btn_busy(True)
         worker = start_worker(
             self, lambda progress=None, should_stop=None: preview_image(path, None, engine_pref),
@@ -416,11 +418,21 @@ class ImageTab(QWidget):
     def _on_worker_finished(self) -> None:
         self._set_busy(False)
         self._preview_btn_busy(False)
-        if self._pending_run:
-            self._pending_run = False
-            # Give the finished thread a moment to be fully reaped before the
-            # next one starts (the guard refuses to run two at once).
-            QTimer.singleShot(0, self._run)
+        self._drain_pending()
+
+    def _drain_pending(self) -> None:
+        if not self._pending_run:
+            return
+        if running_workers(self):
+            # A modal preview dialog runs a nested event loop, so the worker's
+            # ``finished`` signal can arrive before the user accepts.  Retry
+            # until the thread is really reaped instead of dropping the action.
+            QTimer.singleShot(20, self._drain_pending)
+            return
+        self._pending_run = False
+        # Give the finished thread a moment to be fully reaped before the
+        # next one starts (the guard refuses to run two at once).
+        QTimer.singleShot(0, self._run)
 
     # -- run ---------------------------------------------------------------
     def _build_request(self) -> ImageFillRequest | None:
@@ -463,6 +475,8 @@ class ImageTab(QWidget):
         request = self._build_request()
         if request is None:
             return
+        # A manual run satisfies a run queued from the preview dialog.
+        self._pending_run = False
         engine_pref = request.ocr_engine
         self._set_busy(True)
         self.status_label.setText("正在批量识别并填表…")
@@ -512,6 +526,7 @@ class ImageTab(QWidget):
         if show_preview(self, result):
             # The preview thread is still winding down; run after it finished.
             self._pending_run = True
+            self._drain_pending()
 
     def _on_done(self, report) -> None:
         self.status_label.setText(f"完成：写入 {report.written} 处。")
@@ -547,6 +562,11 @@ class ImageTab(QWidget):
         if target:
             self.target_edit.setText(target)
             self._load_sheets(target)
+        else:
+            # A template saved without a target must not keep the previous
+            # workbook selected behind the user's back.
+            self.target_edit.clear()
+            self.sheet_combo.clear()
         self.output_edit.setText(data.get("output_path") or "")
         sheet = data.get("sheet") or ""
         if sheet:
@@ -557,7 +577,9 @@ class ImageTab(QWidget):
         self.anchor_edit.setText(data.get("anchor") or "A1")
         self.append_box.setChecked(bool(data.get("append", True)))
         self.clear_box.setChecked(bool(data.get("clear_sheet", False)))
-        self.mode_combo.setCurrentIndex(int(data.get("mode", 0) or 0))
+        mode = int(data.get("mode", 0) or 0)
+        self.mode_combo.setCurrentIndex(
+            max(0, min(mode, self.mode_combo.count() - 1)))
         engine = data.get("ocr_engine") or "自动"
         index = self.engine_combo.findText(engine)
         if index >= 0:

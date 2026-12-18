@@ -785,5 +785,326 @@ class UiInteractionRegressionTests(unittest.TestCase):
             win.close()
 
 
+    # -- preview dialog (nested event loop) --------------------------------
+    def test_text_tab_preview_accept_starts_run_after_modal_dialog(self):
+        """The worker's finished signal arrives inside the modal dialog loop."""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import load_workbook, Workbook
+
+        import app.ui.text_tab as text_tab_module
+        from app.ui.text_tab import TextTab
+
+        def modal_accept(parent, result):
+            # QDialog.exec() runs a nested event loop: queued signals such as
+            # QThread.finished are delivered before it returns.
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                time.sleep(0.005)
+            return True
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(path)
+
+            tab = TextTab()
+            original = text_tab_module.show_preview
+            text_tab_module.show_preview = modal_accept
+            try:
+                tab.target_edit.setText(str(path))
+                tab.output_edit.setText(str(path))
+                tab.sheet_combo.addItems(["S"])
+                tab.headers = ["姓名", "工号"]
+                tab.records = [{"姓名": "张三", "工号": "E001"}]
+
+                tab._preview_run()
+                self.assertTrue(wait_until(
+                    lambda: load_workbook(path)["S"].max_row >= 2, timeout=5))
+                sheet = load_workbook(path)["S"]
+                self.assertEqual(sheet["A2"].value, "张三")
+                self.assertEqual(sheet["B2"].value, "E001")
+                self.assertFalse(tab._pending_run)
+            finally:
+                text_tab_module.show_preview = original
+                tab.close()
+
+    def test_cross_tab_preview_accept_starts_run_after_modal_dialog(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import app.ui.cross_tab as cross_tab_module
+        from app.core.models import FillReport, MappingEntry, TargetRef
+        from app.core.preview import PreviewResult
+        from app.core.validation import ValidationResult
+        from app.ui.cross_tab import CrossTab
+
+        def modal_accept(parent, result):
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                time.sleep(0.005)
+            return True
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.csv"
+            source.write_text("姓名,工号\n张三,E001\n", encoding="utf-8-sig")
+            target = Path(directory) / "target.xlsx"
+            target.write_bytes(b"placeholder")
+
+            cross = CrossTab()
+            original_preview = cross_tab_module.show_preview
+            original_fill = cross_tab_module.fill_cross_files
+            original_build = cross_tab_module.build_cross_preview
+            calls = []
+            cross_tab_module.show_preview = modal_accept
+            cross_tab_module.fill_cross_files = (
+                lambda request, should_stop=None:
+                calls.append(request) or FillReport(title="跨文件填表"))
+            cross_tab_module.build_cross_preview = (
+                lambda request, should_stop=None: PreviewResult(
+                    title="预览", summary="s", total_rows=1,
+                    issues=ValidationResult()))
+            try:
+                cross.source_list.addItem(str(source))
+                cross.target_list.addItem(str(target))
+                cross.mapping_table.load([MappingEntry(
+                    source="姓名",
+                    target=TargetRef(kind="xlsx_cell", sheet="S", cell="A2"))])
+
+                cross._preview_run()
+                self.assertTrue(wait_until(lambda: bool(calls), timeout=5))
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(cross._pending_run)
+            finally:
+                cross_tab_module.show_preview = original_preview
+                cross_tab_module.fill_cross_files = original_fill
+                cross_tab_module.build_cross_preview = original_build
+                cross.close()
+
+    def test_image_tab_preview_accept_starts_run_after_modal_dialog(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import app.core.filler as filler_module
+        import app.ui.image_tab as image_tab_module
+        from app.core.models import FillReport
+        from app.core.preview import PreviewResult
+        from app.core.validation import ValidationResult
+        from app.ui.image_tab import ImageTab
+
+        def modal_accept(parent, result):
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                time.sleep(0.005)
+            return True
+
+        original_preview = image_tab_module.build_image_preview
+        original_engine = image_tab_module.ocr_module.get_ocr_engine
+        original_fill = filler_module.fill_from_images
+        original_show = image_tab_module.show_preview
+        calls = []
+        image_tab_module.build_image_preview = lambda request, ocr_engine=None, should_stop=None: PreviewResult(
+            title="预览", summary="s", total_rows=1, issues=ValidationResult())
+        image_tab_module.ocr_module.get_ocr_engine = lambda prefer="auto": object()
+        filler_module.fill_from_images = (
+            lambda request, ocr_engine=None, should_stop=None:
+            calls.append(request) or FillReport(title="图片识别批量填表"))
+        image_tab_module.show_preview = modal_accept
+
+        tab = ImageTab()
+        try:
+            with TemporaryDirectory() as directory:
+                image = Path(directory) / "invoice.png"
+                image.write_bytes(b"not-read-because-stubbed")
+                target = Path(directory) / "target.xlsx"
+                target.write_bytes(b"not-read-because-stubbed")
+                tab.image_list.addItem(str(image))
+                tab.target_edit.setText(str(target))
+
+                tab._preview_run()
+                self.assertTrue(wait_until(lambda: bool(calls), timeout=5))
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(tab._pending_run)
+        finally:
+            image_tab_module.build_image_preview = original_preview
+            image_tab_module.ocr_module.get_ocr_engine = original_engine
+            filler_module.fill_from_images = original_fill
+            image_tab_module.show_preview = original_show
+            tab.close()
+
+    # -- templates / pickers ------------------------------------------------
+    def test_text_tab_template_without_target_clears_previous_target(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(path)
+
+            tab = TextTab()
+            try:
+                tab.target_edit.setText(str(path))
+                tab._load_target(str(path))
+                self.assertEqual(tab.target_header_edit.toPlainText(), "姓名、工号")
+
+                tab._apply_template_data({})
+                self.assertEqual(tab.target_edit.text(), "")
+                self.assertEqual(tab.sheet_combo.count(), 0)
+                self.assertEqual(tab.target_header_edit.toPlainText(), "")
+                self.assertFalse(tab._header_timer.isActive())
+                self.assertEqual(tab._build_request().target_path, "")
+            finally:
+                tab.close()
+
+    def test_image_tab_template_without_target_clears_previous_target(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        from app.ui.image_tab import ImageTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.save(path)
+
+            tab = ImageTab()
+            try:
+                tab.target_edit.setText(str(path))
+                tab._load_sheets(str(path))
+                self.assertEqual(tab.sheet_combo.count(), 1)
+
+                tab._apply_template_data({"mode": 99})
+                self.assertEqual(tab.target_edit.text(), "")
+                self.assertEqual(tab.sheet_combo.count(), 0)
+                self.assertEqual(tab.mode_combo.currentIndex(), 1)
+            finally:
+                tab.close()
+
+    def test_text_tab_cancelled_picker_keeps_loaded_sources(self):
+        import app.ui.text_tab as text_tab_module
+        from app.ui.text_tab import TextTab
+
+        tab = TextTab()
+        original = text_tab_module.pick_files
+        text_tab_module.pick_files = lambda *args, **kwargs: []
+        calls = []
+        tab._load_sources = lambda: calls.append(True)
+        try:
+            tab.source_list.addItem("source.csv")
+            tab._add_sources()
+            tab._remove_source()          # nothing selected
+            self.assertEqual(calls, [])
+
+            tab._clear_sources()          # has an item: must reload/clear
+            self.assertEqual(calls, [True])
+            self.assertEqual(tab.source_list.count(), 0)
+            tab._clear_sources()          # already empty: nothing to do
+            self.assertEqual(calls, [True])
+        finally:
+            text_tab_module.pick_files = original
+            tab.close()
+
+    # -- side panel / main window -----------------------------------------
+    def test_side_panel_toggle_expands_a_collapsed_panel(self):
+        from app.ui.main_window import MainWindow
+
+        win = MainWindow()
+        try:
+            win._toggle_side_panel()
+            panel = win.side_panel
+            self.assertTrue(panel.isVisible())
+            panel.set_collapsed(True, animated=False)
+            self.assertTrue(panel.is_collapsed())
+
+            win._toggle_side_panel()
+            self.assertTrue(panel.isVisible())
+            self.assertFalse(panel.is_collapsed())
+            self.assertTrue(win._side_action.isChecked())
+
+            win._toggle_side_panel()
+            self.assertFalse(panel.isVisible())
+            self.assertFalse(win._side_action.isChecked())
+        finally:
+            win.close()
+
+    def test_side_panel_shortcut_works_across_windows(self):
+        from PySide6.QtCore import Qt
+
+        from app.ui.main_window import MainWindow
+
+        win = MainWindow()
+        try:
+            self.assertEqual(win._side_action.shortcutContext(),
+                             Qt.ApplicationShortcut)
+        finally:
+            win.close()
+
+    def test_side_panel_dedupes_duplicate_target_headers(self):
+        from app.ui.side_panel import SidePanel
+
+        panel = SidePanel()
+        try:
+            panel.set_fields_from_headers(["姓名", "姓名", "部门"])
+            self.assertEqual([label for label, _ in panel.fields()],
+                             ["姓名", "部门"])
+        finally:
+            panel.hide_panel()
+
+    # -- worker errors / overlay ------------------------------------------
+    def test_worker_reports_user_errors_without_traceback(self):
+        from app.core.errors import DataError
+        from app.ui.common import Worker
+
+        def failing():
+            raise DataError("没有可填写的数据。")
+
+        worker = Worker(failing)
+        messages = []
+        worker.failed.connect(messages.append)
+        worker.start()
+        try:
+            self.assertTrue(wait_until(lambda: bool(messages), timeout=3))
+            self.assertEqual(messages, ["没有可填写的数据。"])
+        finally:
+            worker.wait(3000)
+
+    def test_overlay_finish_clears_pending_hold_state(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+
+        from app.ui.screen_select import SelectionOverlay
+
+        overlay = SelectionOverlay()
+        press = QMouseEvent(QEvent.MouseButtonPress, QPointF(20, 20),
+                            QPointF(20, 20), Qt.RightButton, Qt.RightButton,
+                            Qt.NoModifier)
+        QApplication.sendEvent(overlay, press)
+        self.assertTrue(overlay._hold_timer.isActive())
+
+        QApplication.sendEvent(overlay, QKeyEvent(
+            QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+        self.assertFalse(overlay._hold_timer.isActive())
+        self.assertIsNone(overlay._press_widget)
+        self.assertFalse(overlay._dragging)
+        self.assertIsNone(overlay._current)
+        overlay.close()
+
+
 if __name__ == "__main__":
     unittest.main()

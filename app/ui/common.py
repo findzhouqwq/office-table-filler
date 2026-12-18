@@ -11,7 +11,7 @@ from PySide6.QtCore import QSettings, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QFileDialog, QMessageBox, QWidget,
                                QApplication)
 
-from ..core.errors import CancelledError
+from ..core.errors import AppError, CancelledError
 
 
 def app_settings() -> QSettings:
@@ -135,6 +135,10 @@ class Worker(QThread):
             result = self._func(*self._args, **kwargs)
         except CancelledError:
             self.cancelled.emit()
+            return
+        except AppError as exc:
+            # Expected, user-facing failure: show the readable message only.
+            self.failed.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001 - surface to the UI
             self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")

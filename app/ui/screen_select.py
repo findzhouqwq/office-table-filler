@@ -115,6 +115,7 @@ class SelectionOverlay(QWidget):
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         """Show the overlay over the whole virtual desktop."""
+        self._hold_timer.stop()
         self._regions.clear()
         self._press_widget = None
         self._press_screen = None
@@ -280,6 +281,13 @@ class SelectionOverlay(QWidget):
     # -- reading / closing -------------------------------------------------
     def finish(self) -> None:
         """Read every selected region and emit :attr:`finished`."""
+        # Enter can be pressed while the right button is still held: drop the
+        # pending hold/drag so no timer fires on an overlay that is now hidden.
+        self._hold_timer.stop()
+        self._press_widget = None
+        self._press_screen = None
+        self._dragging = False
+        self._current = None
         if not self._regions:
             self._hint = "请先长按右键拖动，框选至少一块单元格区域"
             self._update_hud()

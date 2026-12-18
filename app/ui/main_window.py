@@ -158,6 +158,9 @@ class MainWindow(QMainWindow):
         self._side_action = QAction("侧边填表助手", self)
         self._side_action.setCheckable(True)
         self._side_action.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        # Application-wide so the shortcut also works while the side panel (a
+        # separate tool window) has focus.
+        self._side_action.setShortcutContext(Qt.ApplicationShortcut)
         self._side_action.setToolTip("在屏幕右缘打开 / 关闭填表助手")
         self._side_action.triggered.connect(self._toggle_side_panel)
         tools_menu.addAction(self._side_action)
@@ -189,9 +192,11 @@ class MainWindow(QMainWindow):
 
     def _toggle_side_panel(self, checked: bool = False) -> None:
         panel = self._ensure_side_panel()
-        if panel.isVisible():
+        if panel.isVisible() and not panel.is_collapsed():
             panel.hide_panel()
         else:
+            # A collapsed rail is still visible; toggling it should expand the
+            # panel again instead of making it disappear.
             panel.show_panel()
         self._side_action.setChecked(panel.isVisible())
 

@@ -594,9 +594,14 @@ class SidePanel(QWidget):
         """Replace the field names, keeping values of rows with the same name."""
         existing = {label: value for label, value in self.fields()}
         self._clear_rows()
+        seen: set[str] = set()
         for header in headers:
             header = str(header).strip()
-            if header:
+            # Duplicate target headers map to one field only: the writer looks
+            # values up by name, so a second row with the same label would
+            # silently overwrite the first value.
+            if header and header not in seen:
+                seen.add(header)
                 self.add_field(header, existing.get(header, ""), save=False)
         self._empty_hint.setVisible(not self._rows)
         self._schedule_save()
@@ -621,7 +626,7 @@ class SidePanel(QWidget):
             self._set_status("未找到目标表格，请先在主界面选择目标表格。")
             return
         self.set_fields_from_headers(headers)
-        self._set_status(f"已读取 {len(headers)} 个表头字段，可逐项填写。")
+        self._set_status(f"已读取 {len(self._rows)} 个表头字段，可逐项填写。")
 
     def _headers(self) -> list[str]:
         if self.headers_provider is None:

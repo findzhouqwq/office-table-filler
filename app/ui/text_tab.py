@@ -229,7 +229,7 @@ class TextTab(QWidget):
         self._refresh_target_headers(path)
 
     def _schedule_header_refresh(self, *_args) -> None:
-        if self._target_loading:
+        if self._target_loading or not self.target_edit.text().strip():
             return
         self._header_timer.start()
 
@@ -275,16 +275,23 @@ class TextTab(QWidget):
 
     def _add_sources(self) -> None:
         files = pick_files(self, "选择来源数据", SOURCE_EXTS, multi=True)
+        if not files:
+            return
         for path in files:
             self.source_list.addItem(QListWidgetItem(path))
         self._load_sources()
 
     def _remove_source(self) -> None:
-        for item in self.source_list.selectedItems():
+        selected = self.source_list.selectedItems()
+        if not selected:
+            return
+        for item in selected:
             self.source_list.takeItem(self.source_list.row(item))
         self._load_sources()
 
     def _clear_sources(self) -> None:
+        if not self.source_list.count():
+            return
         self.source_list.clear()
         self._load_sources()
 
@@ -406,6 +413,8 @@ class TextTab(QWidget):
         if not request.records and not request.text.strip():
             show_error(self, "缺少数据", "请添加来源文件或粘贴文本。")
             return
+        # A manual run satisfies a run queued from the preview dialog.
+        self._pending_run = False
         self._set_busy(True)
         self.status_label.setText("正在填表…")
         worker = start_worker(
@@ -449,6 +458,7 @@ class TextTab(QWidget):
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
             self._pending_run = True
+            self._drain_pending()
 
     def _on_preview_failed(self, message: str) -> None:
         self.status_label.setText("预览失败。")
@@ -477,6 +487,14 @@ class TextTab(QWidget):
         self._drain_pending()
 
     def _drain_pending(self) -> None:
+        if not (self._pending_reload or self._pending_run):
+            return
+        if running_workers(self):
+            # A modal preview dialog runs a nested event loop, so the worker's
+            # ``finished`` signal can arrive before the user accepts.  Retry
+            # until the thread is really reaped instead of dropping the action.
+            QTimer.singleShot(20, self._drain_pending)
+            return
         if self._pending_reload:
             self._pending_reload = False
             QTimer.singleShot(0, self._load_sources)
@@ -506,6 +524,10 @@ class TextTab(QWidget):
         if target:
             self.target_edit.setText(target)
             self._load_target(target)
+        else:
+            # A template saved without a target must not keep the previous
+            # workbook selected behind the user's back.
+            self._clear_target()
         self.output_edit.setText(data.get("output_path") or "")
         sheet = data.get("sheet") or ""
         if sheet:
@@ -513,11 +535,26 @@ class TextTab(QWidget):
             if index >= 0:
                 self.sheet_combo.setCurrentIndex(index)
         self.header_spin.setValue(int(data.get("header_row", 1) or 1))
+        if target:
+            # Reflect the template's sheet / header row right away (and cancel
+            # the debounced refresh that the setValue / setCurrentIndex queued).
+            self._header_timer.stop()
+            self._refresh_target_headers()
         self.append_box.setChecked(bool(data.get("append", True)))
         self.clear_box.setChecked(bool(data.get("clear_sheet", False)))
         self.plan_table.load(
             [FieldMapping.from_dict(item) for item in data.get("column_plan", [])])
         self._load_sources()
+
+    def _clear_target(self) -> None:
+        self._header_timer.stop()
+        self._target_loading = True
+        try:
+            self.target_edit.clear()
+            self.sheet_combo.clear()
+            self.target_header_edit.clear()
+        finally:
+            self._target_loading = False
 
     def _save_template(self, name: str) -> None:
         try:

@@ -406,6 +406,8 @@ class CrossTab(QWidget):
         request = self._build_request()
         if request is None:
             return
+        # A manual run satisfies a run queued from the preview dialog.
+        self._pending_run = False
         self._set_busy(True)
         self.status_label.setText("正在跨文件填表…")
         worker = start_worker(
@@ -445,6 +447,7 @@ class CrossTab(QWidget):
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
             self._pending_run = True
+            self._drain_pending()
 
     def _on_preview_failed(self, message: str) -> None:
         self.status_label.setText("预览失败。")
@@ -472,6 +475,14 @@ class CrossTab(QWidget):
         self._drain_pending()
 
     def _drain_pending(self) -> None:
+        if not (self._pending_reload or self._pending_run):
+            return
+        if running_workers(self):
+            # A modal preview dialog runs a nested event loop, so the worker's
+            # ``finished`` signal can arrive before the user accepts.  Retry
+            # until the thread is really reaped instead of dropping the action.
+            QTimer.singleShot(20, self._drain_pending)
+            return
         if self._pending_reload:
             self._pending_reload = False
             if self.source_list.count():

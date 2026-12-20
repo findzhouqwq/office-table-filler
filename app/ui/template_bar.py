@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout,
 
 from ..core import templates
 from ..core.errors import AppError
-from .common import save_file, show_error, show_info
+from .common import confirm, save_file, show_error, show_info
 
 
 class TemplateBar(QFrame):
@@ -116,8 +116,18 @@ class TemplateBar(QFrame):
         try:
             template = templates.import_template(path, self.kind)
         except AppError as exc:
-            show_error(self, "导入失败", str(exc))
-            return
+            if "已存在" not in str(exc) or not confirm(
+                    self, "覆盖模板",
+                    f"{exc}\n\n覆盖前会自动保留旧模板备份。确定覆盖吗？"):
+                if "已存在" not in str(exc):
+                    show_error(self, "导入失败", str(exc))
+                return
+            try:
+                template = templates.import_template(
+                    path, self.kind, overwrite=True)
+            except AppError as retry_exc:
+                show_error(self, "导入失败", str(retry_exc))
+                return
         self.refresh()
         self.select(template.name)
         show_info(self, "导入成功", f"已导入模板：{template.name}")

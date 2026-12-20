@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFileDialog, QGroupBox,
@@ -38,6 +40,7 @@ class ImageTab(QWidget):
         self.worker: Worker | None = None
         self._workers: list[Worker] = []
         self._pending_run = False
+        self._pending_request: ImageFillRequest | None = None
         self._preview_seq = 0
         self._build()
 
@@ -46,11 +49,16 @@ class ImageTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
+        self._form = QWidget()
+        self._form.setObjectName("TabForm")
+        form_root = QVBoxLayout(self._form)
+        form_root.setContentsMargins(0, 0, 0, 0)
+        form_root.setSpacing(12)
 
         self.template_bar = TemplateBar("image")
         self.template_bar.save_requested.connect(self._save_template)
         self.template_bar.load_requested.connect(self._load_template)
-        root.addWidget(self.template_bar)
+        form_root.addWidget(self.template_bar)
 
         # ---- target + recognition settings (side by side) ----
         top = QHBoxLayout()
@@ -122,7 +130,7 @@ class ImageTab(QWidget):
         sgrid.addWidget(hint_label("网格识别依赖图片中的表格线；照片建议先裁正。"))
         sgrid.addStretch(1)
         top.addWidget(settings, 2)
-        root.addLayout(top)
+        form_root.addLayout(top)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -137,6 +145,8 @@ class ImageTab(QWidget):
         images_card.setMinimumHeight(110)
         igrid = images_card.body
         self.image_list = FileList("添加图片或 PDF 后，选择文件预览识别结果。")
+        self.image_list.itemSelectionChanged.connect(
+            self._on_preview_selection_changed)
         igrid.addWidget(self.image_list, 1)
         btns = QHBoxLayout()
         self.add_btn = QPushButton("添加图片或 PDF…")
@@ -216,7 +226,8 @@ class ImageTab(QWidget):
         rgrid.addWidget(detail_card, 1)
         splitter.addWidget(right)
         splitter.setSizes([520, 640])
-        root.addWidget(splitter, 4)
+        form_root.addWidget(splitter, 1)
+        root.addWidget(self._form, 1)
 
         # ---- run bar ----
         self.validate_btn = QPushButton("预览 / 校验")
@@ -347,6 +358,12 @@ class ImageTab(QWidget):
         if status:
             self.status_label.setText(status)
 
+    def _on_preview_selection_changed(self) -> None:
+        # A preview is for the selected image.  Selecting another image while
+        # OCR is still running used to leave the old image's matrix on screen
+        # under the new selection; bump the sequence and clear it immediately.
+        self._reset_preview("已选择其他图片，请重新预览。")
+
     def _images(self) -> list[str]:
         return [self.image_list.item(i).text()
                 for i in range(self.image_list.count())]
@@ -372,7 +389,7 @@ class ImageTab(QWidget):
         worker = start_worker(
             self, lambda progress=None, should_stop=None: preview_image(path, None, engine_pref),
             on_done=lambda data: self._on_preview(sequence, data),
-            on_fail=self._on_fail,
+            on_fail=lambda message: self._on_preview_failed(sequence, message),
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
             self._preview_btn_busy(False)
@@ -384,10 +401,17 @@ class ImageTab(QWidget):
     def _on_preview(self, sequence: int, data: dict) -> None:
         if sequence != self._preview_seq:
             return
+        name = os.path.basename(str(data.get("path", "")))
         self.status_label.setText(
-            f"识别完成：{data['engine']}，{len(data['words'])} 个词，"
+            f"识别完成（{name}）：{data['engine']}，{len(data['words'])} 个词，"
             f"{data['rows']}行 × {data['cols']}列，耗时 {data['elapsed']:.2f}s")
         self._render_preview(data)
+
+    def _on_preview_failed(self, sequence: int, message: str) -> None:
+        if sequence != self._preview_seq:
+            return
+        self.status_label.setText("识别失败。")
+        show_error(self, "识别失败", message)
 
     def _render_preview(self, data: dict) -> None:
         matrix = data.get("matrix") or []
@@ -430,9 +454,11 @@ class ImageTab(QWidget):
             QTimer.singleShot(20, self._drain_pending)
             return
         self._pending_run = False
+        request = self._pending_request
+        self._pending_request = None
         # Give the finished thread a moment to be fully reaped before the
         # next one starts (the guard refuses to run two at once).
-        QTimer.singleShot(0, self._run)
+        QTimer.singleShot(0, lambda req=request: self._run(req))
 
     # -- run ---------------------------------------------------------------
     def _build_request(self) -> ImageFillRequest | None:
@@ -447,8 +473,6 @@ class ImageTab(QWidget):
 
         rules = [] if self.mode_combo.currentIndex() == 0 else self.rule_table.to_rules()
         plan = [] if self.mode_combo.currentIndex() == 0 else self.plan_table.to_plan()
-        if self.mode_combo.currentIndex() == 1 and not plan:
-            plan = [FieldMapping(target="A", source="内容")]
         return ImageFillRequest(
             images=images,
             target_path=target,
@@ -467,16 +491,20 @@ class ImageTab(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.run_btn.setEnabled(not busy)
         self.validate_btn.setEnabled(not busy)
+        if hasattr(self, "_form"):
+            self._form.setEnabled(not busy)
 
-    def _run(self) -> None:
+    def _run(self, request: ImageFillRequest | bool | None = None) -> None:
         if running_workers(self):
             self.status_label.setText("上一个任务还在运行，请稍候…")
             return
-        request = self._build_request()
+        if not isinstance(request, ImageFillRequest):
+            request = self._build_request()
         if request is None:
             return
         # A manual run satisfies a run queued from the preview dialog.
         self._pending_run = False
+        self._pending_request = None
         engine_pref = request.ocr_engine
         self._set_busy(True)
         self.status_label.setText("正在批量识别并填表…")
@@ -511,7 +539,9 @@ class ImageTab(QWidget):
             return build_image_preview(request, ocr_engine=engine,
                                        should_stop=should_stop)
 
-        worker = start_worker(self, job, on_done=self._on_preview_result,
+        worker = start_worker(
+            self, job,
+            on_done=lambda result: self._on_preview_result(request, result),
                               on_fail=self._on_fail,
                               on_cancelled=self._on_cancelled,
                               on_finished=self._on_worker_finished)
@@ -519,13 +549,14 @@ class ImageTab(QWidget):
             self._set_busy(False)
             self.status_label.setText("上一个任务还在运行，请稍候…")
 
-    def _on_preview_result(self, result) -> None:
+    def _on_preview_result(self, request: ImageFillRequest, result) -> None:
         self.status_label.setText(
             f"预览完成：预计写入 {result.total_rows} 行，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
             # The preview thread is still winding down; run after it finished.
             self._pending_run = True
+            self._pending_request = request
             self._drain_pending()
 
     def _on_done(self, report) -> None:
@@ -584,6 +615,10 @@ class ImageTab(QWidget):
         index = self.engine_combo.findText(engine)
         if index >= 0:
             self.engine_combo.setCurrentIndex(index)
+        else:
+            # An imported template can name an OCR engine that is not installed
+            # here.  Do not silently keep the previously selected engine.
+            self.engine_combo.setCurrentIndex(0)
         self.rule_table.load(
             [ExtractionRule.from_dict(item) for item in data.get("extraction_rules", [])])
         self.plan_table.load(
@@ -614,4 +649,6 @@ class ImageTab(QWidget):
         self.status_label.setText(f"已应用模板：{name}")
 
     def on_before_close(self) -> bool:
+        self._pending_run = False
+        self._pending_request = None
         return stop_workers(self)

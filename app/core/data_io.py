@@ -90,6 +90,38 @@ class TableData:
         return len(self.rows)
 
 
+def _pad_ragged_table(headers: list[str], rows: list[list[object]],
+                      source: str) -> TableData:
+    """Keep values in data rows that are wider than the declared header row.
+
+    CSV/JSON files in the wild are not always rectangular.  Iterating only the
+    header names used to silently discard every extra cell on the right.  Add
+    clearly named columns for those positions instead and expose short rows as
+    empty strings so all downstream code sees a rectangular table.
+    """
+    headers = list(headers)
+    rows = [list(row) for row in rows]
+    original_width = len(headers)
+    width = max([original_width] + [len(row) for row in rows])
+    used = set(headers)
+    while len(headers) < width:
+        index = len(headers) + 1
+        name = f"列{index}"
+        while name in used:
+            name += "_"
+        used.add(name)
+        headers.append(name)
+    for row in rows:
+        if len(row) < width:
+            row.extend([""] * (width - len(row)))
+    warnings: list[str] = []
+    if len(headers) > original_width:
+        warnings.append(
+            f"部分数据行比表头多 {len(headers) - original_width} 列，"
+            "已按列顺序补全表头，请核对列对应关系。")
+    return TableData(headers=headers, rows=rows, source=source, warnings=warnings)
+
+
 # ---------------------------------------------------------------------------
 # Delimited text
 # ---------------------------------------------------------------------------
@@ -110,9 +142,11 @@ def load_delimited(path: str, encoding: str | None = None, delimiter: str | None
         headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[0])]
         data = rows[1:]
     else:
+        if header_row > len(rows):
+            raise DataError(f"表头行 {header_row} 超出文件范围：{path}")
         headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[header_row - 1])]
         data = rows[header_row:]
-    return TableData(headers=headers, rows=[list(r) for r in data], source=path)
+    return _pad_ragged_table(headers, [list(r) for r in data], path)
 
 
 def load_json_table(path: str) -> TableData:
@@ -128,17 +162,25 @@ def load_json_table(path: str) -> TableData:
         if "rows" in data:
             raw_rows = data.get("rows") or []
             headers = [str(h) for h in data.get("headers", [])]
-            if not headers and raw_rows and all(isinstance(r, dict) for r in raw_rows):
-                for item in raw_rows:
+            for item in raw_rows:
+                if isinstance(item, dict):
                     for key in item:
                         if str(key) not in headers:
                             headers.append(str(key))
-            rows = [[r if not isinstance(r, dict) else r.get(h, "") for h in headers]
-                    for r in raw_rows]
+            rows: list[list[object]] = []
+            for item in raw_rows:
+                if isinstance(item, dict):
+                    rows.append([item.get(head, "") for head in headers])
+                elif isinstance(item, (list, tuple)):
+                    # Preserve list rows as-is; selecting by `headers` here
+                    # would keep only the first cell (or nest the whole row).
+                    rows.append(list(item))
+                else:
+                    rows.append([item])
             if not headers:
-                width = max((len(r) for r in raw_rows if isinstance(r, list)), default=0)
+                width = max((len(r) for r in rows), default=0)
                 headers = [f"列{i + 1}" for i in range(width)]
-            return TableData(headers, rows, path)
+            return _pad_ragged_table(headers, rows, path)
         data = [data]
     if not isinstance(data, list) or not data:
         raise DataError("JSON 顶层应为数组或带 rows 的对象。")
@@ -152,7 +194,7 @@ def load_json_table(path: str) -> TableData:
         return TableData(headers, rows, path)
     rows = [item if isinstance(item, list) else [item] for item in data]
     width = max(len(r) for r in rows)
-    return TableData([f"列{i + 1}" for i in range(width)], rows, path)
+    return _pad_ragged_table([f"列{i + 1}" for i in range(width)], rows, path)
 
 
 # ---------------------------------------------------------------------------
@@ -310,5 +352,3 @@ def load_pptx(path: str) -> PptxModel:
                 slide_model.tables.append(rows)
         model.slides.append(slide_model)
     return model
-
-

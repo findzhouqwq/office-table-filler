@@ -62,6 +62,49 @@ class TemplateTests(unittest.TestCase):
         loaded = templates.load_template("导入模板", "cross")
         self.assertEqual(loaded.data, {"mappings": []})
 
+    def test_import_conflict_requires_overwrite_and_backs_up_old_version(self):
+        import json
+
+        templates.save_template("同名模板", "text", {"version": 1})
+        exported = os.path.join(self.tmp, "同名模板-新.json")
+        payload = {
+            "schema": 1, "name": "同名模板", "kind": "text",
+            "created": "", "updated": "", "data": {"version": 2},
+        }
+        with open(exported, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+
+        with self.assertRaises(DataError):
+            templates.import_template(exported, kind="text")
+        self.assertEqual(templates.load_template("同名模板", "text").data,
+                         {"version": 1})
+
+        templates.import_template(exported, kind="text", overwrite=True)
+        self.assertEqual(templates.load_template("同名模板", "text").data,
+                         {"version": 2})
+        backups = []
+        for root, _dirs, files in os.walk(templates.templates_root()):
+            backups.extend(os.path.join(root, name) for name in files
+                           if name.startswith("同名模板.bak-"))
+        self.assertTrue(backups)
+        with open(backups[0], "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["data"], {"version": 1})
+        self.assertEqual([item.name for item in templates.list_templates("text")],
+                         ["同名模板"])
+
+    def test_list_templates_survives_null_updated_timestamp(self):
+        import json
+
+        templates.save_template("时间缺失", "text", {})
+        path = templates._template_path("text", "时间缺失")
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        payload["updated"] = None
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        listed = templates.list_templates("text")
+        self.assertEqual([item.name for item in listed], ["时间缺失"])
+
     def test_delete(self):
         templates.save_template("临时", "text", {})
         self.assertTrue(templates.delete_template("临时", "text"))

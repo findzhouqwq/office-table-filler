@@ -56,6 +56,24 @@ class SpreadsheetTests(unittest.TestCase):
         self.assertEqual(eng.cell_value("Sheet", "A4"), 5)
         eng.close()
 
+    def test_append_rows_skips_formatted_empty_rows(self):
+        from openpyxl import Workbook
+        from openpyxl.styles import PatternFill
+
+        wb = Workbook()
+        wb.active.append(["a", "b"])
+        wb.active.append([1, 2])
+        wb.active["A300"].fill = PatternFill("solid", fgColor="FFFF00")
+        wb.save(self.path)
+        eng = OpenpyxlEngine()
+        eng.open(self.path)
+        try:
+            eng.append_rows("Sheet", [[3, 4]])
+            self.assertEqual(eng.cell_value("Sheet", "A3"), 3)
+            self.assertIsNone(eng.cell_value("Sheet", "A300"))
+        finally:
+            eng.close()
+
     def test_read_block_and_bulk_write(self):
         from openpyxl import Workbook, load_workbook
         wb = Workbook()
@@ -275,6 +293,58 @@ class CellLimitTests(unittest.TestCase):
 
         with self.assertRaises(FillError):
             self.eng.write_cells("数据", [(1, 16385, "x")])
+
+
+class MacroWorkbookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_macro_")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_xltm_save_keeps_the_vba_payload(self):
+        import zipfile
+
+        from openpyxl import Workbook
+
+        base = os.path.join(self.tmp, "base.xlsx")
+        workbook = Workbook()
+        workbook.active["A1"] = "旧值"
+        workbook.save(base)
+        workbook.close()
+        target = os.path.join(self.tmp, "template.xltm")
+        with zipfile.ZipFile(base) as source, \
+                zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as output:
+            for info in source.infolist():
+                data = source.read(info.filename)
+                if info.filename == "[Content_Types].xml":
+                    data = data.replace(
+                        b"</Types>",
+                        b'<Override PartName="/xl/vbaProject.bin" '
+                        b'ContentType="application/vnd.ms-office.vbaProject"/></Types>',
+                    )
+                output.writestr(info, data)
+            output.writestr("xl/vbaProject.bin", b"synthetic-vba-payload")
+
+        engine = OpenpyxlEngine()
+        engine.open(target)
+        try:
+            engine.write_value("Sheet", "A1", "新值")
+            engine.save(target)
+        finally:
+            engine.close()
+
+        with zipfile.ZipFile(target) as result:
+            self.assertIn("xl/vbaProject.bin", result.namelist())
+            self.assertEqual(result.read("xl/vbaProject.bin"),
+                             b"synthetic-vba-payload")
+        check = OpenpyxlEngine()
+        check.open(target)
+        try:
+            self.assertEqual(check.cell_value("Sheet", "A1"), "新值")
+        finally:
+            check.close()
 
 
 if __name__ == "__main__":

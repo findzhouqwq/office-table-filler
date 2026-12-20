@@ -303,7 +303,9 @@ class OpenpyxlEngine(SpreadsheetEngine):
         self._read_only = bool(read_only)
         # ``keep_vba`` is only meaningful when the workbook is saved again, and
         # openpyxl does not accept it for a read-only (streaming) workbook.
-        keep = (keep_vba or self.path.lower().endswith(".xlsm")) and not self._read_only
+        keep = (
+            keep_vba or self.path.lower().endswith((".xlsm", ".xltm"))
+        ) and not self._read_only
         try:
             self._wb = load_workbook(
                 self.path,
@@ -487,14 +489,14 @@ class OpenpyxlEngine(SpreadsheetEngine):
         return written
 
     def append_rows(self, sheet: str, rows: Iterable[Sequence[object]]) -> int:
-        max_row, max_column = self.dims(sheet)
+        from .field_detect import avoid_merged_rows, last_data_row
+
+        _, max_column = self.dims(sheet)
         ws = self._ws(sheet)
-        start = max_row + 1
-        # max_row is unreliable for empty sheets; normalise to 1 when blank.
-        if max_row <= 1 and all(
-            ws.cell(row=1, column=c).value in (None, "") for c in range(1, max_column + 1)
-        ):
-            start = 1
+        # dims()/max_row counts styled but empty cells.  Append after the last
+        # cell that actually has a value, and keep clear of merged ranges.
+        start = last_data_row(ws, 0, 1, max(1, max_column)) + 1
+        start = avoid_merged_rows(ws, start, 1, max(1, max_column))
         return self.write_rows(sheet, start, rows)
 
 

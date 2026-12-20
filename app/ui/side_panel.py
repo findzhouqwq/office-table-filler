@@ -50,6 +50,7 @@ class _FieldRow(QWidget):
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("FieldRow")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -101,7 +102,7 @@ class _FieldRow(QWidget):
         if not text:
             return
         QApplication.clipboard().setText(text)
-        self.copied.emit(text)
+        self.copied.emit(self.name_edit.text().strip() or "字段")
 
     def data(self) -> tuple[str, str]:
         return self.name_edit.text().strip(), self.value_edit.text()
@@ -262,6 +263,7 @@ class SidePanel(QWidget):
             app_settings().value("side_panel/pinned", True, type=bool))
         self.headers_provider: Callable[[], list[str]] | None = None
         self.target_provider: Callable[[], dict | None] | None = None
+        self.busy_provider: Callable[[], bool] | None = None
         self._filling = False
         self._pasting = False
         self._copy_blocks: list[CopyBlock] = []
@@ -536,6 +538,8 @@ class SidePanel(QWidget):
         layout.addWidget(tips)
         scroll.setWidget(body)
         self._update_copy_buttons()
+        self._scroll = scroll
+        self._body = body
         return scroll
 
     def _build_footer(self) -> QWidget:
@@ -583,6 +587,7 @@ class SidePanel(QWidget):
         self._empty_hint.setVisible(False)
         if save:
             self._schedule_save()
+            self._schedule_relayout()
         if focus:
             row.value_edit.setFocus()
         return row
@@ -605,6 +610,7 @@ class SidePanel(QWidget):
                 self.add_field(header, existing.get(header, ""), save=False)
         self._empty_hint.setVisible(not self._rows)
         self._schedule_save()
+        self._schedule_relayout()
 
     def copy_row(self) -> None:
         values = [value.strip() for _, value in self.fields()]
@@ -650,18 +656,22 @@ class SidePanel(QWidget):
 
         headers = self._headers()
         row = split_positional_row(text)
-        if (row and headers and len(row) == len(headers)
+        if (row is not None and headers and len(row) <= len(headers)
                 and len(set(headers)) == len(headers)):
-            existing = {label: value
-                        for label, value in self.fields() if value.strip()}
+            supplied = len(row)
+            row = row + [""] * (len(headers) - len(row))
             self._clear_rows()
             for header, value in zip(headers, row):
-                self.add_field(header, value or existing.get(header, ""),
-                               save=False)
+                # This is an explicit copied row, not an incremental text
+                # extraction.  Empty cells must clear previous values too;
+                # keeping an old phone/name here mixes two people's records.
+                self.add_field(header, value, save=False)
             self._empty_hint.setVisible(not self._rows)
             self._schedule_save()
+            padded = (f"（剪贴板只提供 {supplied} 列，其余列已置空）"
+                      if supplied < len(headers) else "")
             self._set_status(
-                f"已按列顺序识别 {len(row)} 列并填入表头；"
+                f"已按列顺序识别 {len(row)} 列并替换全部旧值{padded}；"
                 "点「直接填入目标表格」追加新行。")
             return
 
@@ -728,11 +738,27 @@ class SidePanel(QWidget):
         if not path:
             self._set_status("请先在主界面选择目标表格，再点「直接填入」。")
             return
-        values = {label.strip(): value
-                  for label, value in self.fields()
-                  if label.strip() and value.strip()}
-        if not values:
+        pairs = [(label.strip(), value) for label, value in self.fields()
+                 if label.strip() and value.strip()]
+        if not pairs:
             self._set_status("没有可填入的内容，请先识别剪贴板或填写字段名和值。")
+            return
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for label, _value in pairs:
+            if label in seen and label not in duplicates:
+                duplicates.append(label)
+            seen.add(label)
+        if duplicates:
+            self._set_status(
+                f"字段名重复：{'、'.join(duplicates[:4])}。"
+                "请先改成不同的字段名，避免后一行的值覆盖前一行。")
+            return
+        values = dict(pairs)
+        if self.busy_provider is not None and self.busy_provider():
+            self._set_status(
+                "主界面还有任务在运行，请等它完成后再「直接填入」，"
+                "避免两个任务同时改写同一张表。")
             return
 
         sheet = str(info.get("sheet", "") or "")
@@ -753,6 +779,10 @@ class SidePanel(QWidget):
         self.fill_btn.setEnabled(False)
         try:
             if not confirm(self, "直接填入表格", prompt):
+                return
+            if self.busy_provider is not None and self.busy_provider():
+                self._set_status(
+                    "主界面任务已开始写入，已取消本次侧栏写入，请稍后重试。")
                 return
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
@@ -857,6 +887,11 @@ class SidePanel(QWidget):
         if not path:
             self._set_status("请先在主界面选择目标表格，再点「一键粘贴」。")
             return
+        if self.busy_provider is not None and self.busy_provider():
+            self._set_status(
+                "主界面还有任务在运行，请等它完成后再「一键粘贴」，"
+                "避免两个任务同时改写同一张表。")
+            return
 
         sheet = str(info.get("sheet", "") or "")
         try:
@@ -873,6 +908,10 @@ class SidePanel(QWidget):
                   f"（表头第 {header_row} 行）\n\n"
                   "从表格末尾插入，保留现有数据；写入前自动备份。继续吗？")
         if not confirm(self, "一键粘贴表格数据", prompt):
+            return
+        if self.busy_provider is not None and self.busy_provider():
+            self._set_status(
+                "主界面任务已开始写入，已取消本次粘贴，请稍后重试。")
             return
 
         self._pasting = True
@@ -920,6 +959,7 @@ class SidePanel(QWidget):
         self._clear_rows()
         self._empty_hint.setVisible(True)
         self._schedule_save()
+        self._schedule_relayout()
         self._set_status("已清空字段。")
 
     def _clear_rows(self) -> None:
@@ -937,10 +977,35 @@ class SidePanel(QWidget):
             row.deleteLater()
         self._empty_hint.setVisible(not self._rows)
         self._schedule_save()
+        self._schedule_relayout()
 
-    def _on_field_copied(self, text: str) -> None:
-        shown = text if len(text) <= 24 else text[:24] + "…"
-        self._set_status(f"已复制「{shown}」到剪贴板。")
+    def _schedule_relayout(self) -> None:
+        QTimer.singleShot(0, self._relayout_rows)
+
+    def _relayout_rows(self) -> None:
+        """Recompute the scroll body's height after rows are added/removed.
+
+        Rebuilding a long list into a short one left the body at its old
+        height on some Qt builds (the old rows are still pending deleteLater),
+        which stretched four field rows across hundreds of pixels.  Refresh
+        the layout after the deferred deletes have run.
+        """
+        body = getattr(self, "_body", None)
+        if body is None:
+            return
+        self._rows_layout.invalidate()
+        layout = body.layout()
+        if layout is not None:
+            layout.activate()
+        body.adjustSize()
+        body.updateGeometry()
+        scroll = getattr(self, "_scroll", None)
+        if scroll is not None:
+            scroll.updateGeometry()
+
+    def _on_field_copied(self, label: str) -> None:
+        # Do not echo a phone / ID number into the persistent status text.
+        self._set_status(f"已复制「{label}」到剪贴板。")
 
     def _schedule_save(self) -> None:
         self._save_timer.start(400)
@@ -963,6 +1028,7 @@ class SidePanel(QWidget):
         for label, value in items:
             self.add_field(label, value, save=False)
         self._empty_hint.setVisible(not self._rows)
+        self._schedule_relayout()
 
     def _save_fields(self) -> None:
         app_settings().setValue("side_panel/fields",

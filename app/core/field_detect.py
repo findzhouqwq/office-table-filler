@@ -355,9 +355,10 @@ def split_positional_row(text: str) -> list[str] | None:
     line = lines[0]
     if "：" in line or _LABEL_VALUE_RE.search(line):
         return None
+    # Preserve trailing empty cells: copying a full Excel row often includes
+    # empty trailing columns, and dropping them shifts the rest of the row out
+    # of positional alignment in the side panel.
     cells = [clean_text(cell) for cell in line.split("\t")]
-    while cells and not cells[-1]:
-        cells.pop()
     if len(cells) < 2 or not any(cells):
         return None
     # A two-column dump copied from a table (label / value / label / value)

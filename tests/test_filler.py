@@ -623,5 +623,198 @@ class WordPlaceholderFormatTests(unittest.TestCase):
         self.assertTrue(cell.paragraphs[0].runs[0].bold)
 
 
+class CrossFillCorrectnessTests(unittest.TestCase):
+    """Regression coverage for silent data loss / misplacement in cross-file fill."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tf_cross_values_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _source_xlsx(self, rows):
+        path = os.path.join(self.tmp, "source.xlsx")
+        workbook = Workbook()
+        for row in rows:
+            workbook.active.append(row)
+        workbook.save(path)
+        workbook.close()
+        return path
+
+    def _target_xlsx(self, rows, name="target.xlsx"):
+        path = os.path.join(self.tmp, name)
+        workbook = Workbook()
+        for row in rows:
+            workbook.active.append(row)
+        workbook.save(path)
+        workbook.close()
+        return path
+
+    def test_docx_table_rows_converts_numbers_and_none_to_text(self):
+        import docx
+
+        source = self._source_xlsx([
+            ["姓名", "金额", "备注"],
+            ["张三", 123.45, None],
+            ["李四", 0, "已核对"],
+        ])
+        template = os.path.join(self.tmp, "模板.docx")
+        document = docx.Document()
+        table = document.add_table(rows=1, cols=3)
+        for index, head in enumerate(["姓名", "金额", "备注"]):
+            table.cell(0, index).text = head
+        document.save(template)
+        out_dir = os.path.join(self.tmp, "out_docx_rows")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=[MappingEntry(source="金额", target=TargetRef(
+                kind="docx_table_rows", table=0, row_start=0))],
+        ))
+
+        result = docx.Document(os.path.join(out_dir, "模板.docx")).tables[0]
+        self.assertEqual([c.text for c in result.rows[1].cells],
+                         ["张三", "123.45", ""])
+        self.assertEqual([c.text for c in result.rows[2].cells],
+                         ["李四", "0", "已核对"])
+
+    def test_xlsx_rows_honours_the_anchor_column(self):
+        source = os.path.join(self.tmp, "source.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名,工号\n张三,E001\n李四,E002\n")
+        target = self._target_xlsx([["占位", ""]], "rows_target.xlsx")
+        out_dir = os.path.join(self.tmp, "out_rows")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[target],
+            output_dir=out_dir,
+            mappings=[MappingEntry(source="姓名", target=TargetRef(
+                kind="xlsx_rows", cell="C2"))],
+        ))
+
+        workbook = load_workbook(os.path.join(out_dir, "rows_target.xlsx"))
+        sheet = workbook.active
+        self.assertIsNone(sheet["A2"].value)
+        self.assertIsNone(sheet["B2"].value)
+        self.assertEqual([sheet["C2"].value, sheet["D2"].value],
+                         ["张三", "E001"])
+        self.assertEqual([sheet["C3"].value, sheet["D3"].value],
+                         ["李四", "E002"])
+        workbook.close()
+
+    def test_empty_source_cells_use_mapping_defaults_in_xlsx_and_docx(self):
+        import docx
+
+        source = self._source_xlsx([
+            ["姓名", "金额", "备注"],
+            ["张三", 0, None],
+            ["李四", "", ""],
+        ])
+        target = self._target_xlsx([["姓名", "金额", "备注"]], "defaults.xlsx")
+        out_xlsx = os.path.join(self.tmp, "out_defaults")
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[target],
+            output_dir=out_xlsx,
+            mappings=[
+                MappingEntry(source="姓名", target=TargetRef(
+                    kind="xlsx_cell", cell="A2", row=1)),
+                MappingEntry(source="金额", target=TargetRef(
+                    kind="xlsx_cell", cell="B2", row=1), default="0.00"),
+                MappingEntry(source="备注", target=TargetRef(
+                    kind="xlsx_cell", cell="C2", row=1), default="待补充"),
+            ],
+        ))
+        workbook = load_workbook(os.path.join(out_xlsx, "defaults.xlsx"))
+        sheet = workbook.active
+        self.assertEqual([sheet["A2"].value, sheet["B2"].value, sheet["C2"].value],
+                         ["张三", "0", "待补充"])
+        self.assertEqual([sheet["A3"].value, sheet["B3"].value, sheet["C3"].value],
+                         ["李四", "0.00", "待补充"])
+        workbook.close()
+
+        template = os.path.join(self.tmp, "defaults.docx")
+        document = docx.Document()
+        document.add_paragraph("备注：{{备注}}")
+        document.save(template)
+        out_docx = os.path.join(self.tmp, "out_defaults_docx")
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[template],
+            output_dir=out_docx,
+            mappings=[MappingEntry(source="备注", target=TargetRef(
+                kind="docx_placeholder", placeholder="备注"), default="待补充")],
+        ))
+        filled = docx.Document(os.path.join(out_docx, "defaults_001.docx"))
+        self.assertEqual(filled.paragraphs[0].text, "备注：待补充")
+
+    def test_pptx_table_cell_keeps_font_and_paragraph_formatting(self):
+        from pptx import Presentation
+        from pptx.dml.color import RGBColor
+        from pptx.enum.text import PP_ALIGN
+        from pptx.util import Inches, Pt
+
+        source = os.path.join(self.tmp, "pptx_source.csv")
+        with open(source, "w", encoding="utf-8-sig") as fh:
+            fh.write("姓名\n张三\n")
+        template = os.path.join(self.tmp, "styled.pptx")
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        shape = slide.shapes.add_table(2, 1, Inches(1), Inches(1),
+                                       Inches(3), Inches(1.2))
+        table = shape.table
+        table.cell(0, 0).text = "姓名"
+        run = table.cell(1, 0).text_frame.paragraphs[0].add_run()
+        run.text = "占位"
+        run.font.bold = True
+        run.font.size = Pt(24)
+        run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+        table.cell(1, 0).text_frame.paragraphs[0].alignment = PP_ALIGN.RIGHT
+        prs.save(template)
+        out_dir = os.path.join(self.tmp, "out_pptx_style")
+
+        fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[template],
+            output_dir=out_dir, batch_by_row=False,
+            mappings=[MappingEntry(source="姓名", target=TargetRef(
+                kind="pptx_table_cell", slide=0, table=0, row=1, col=0))],
+        ))
+
+        result = Presentation(os.path.join(out_dir, "styled.pptx"))
+        cell = [s for s in result.slides[0].shapes
+                if getattr(s, "has_table", False) and s.has_table][0].table.cell(1, 0)
+        self.assertEqual(cell.text, "张三")
+        paragraph = cell.text_frame.paragraphs[0]
+        self.assertEqual(paragraph.alignment, PP_ALIGN.RIGHT)
+        styled = paragraph.runs[0].font
+        self.assertTrue(styled.bold)
+        self.assertEqual(styled.size.pt, 24)
+        self.assertEqual(str(styled.color.rgb), "C00000")
+
+    def test_append_ignores_formatted_empty_rows(self):
+        from openpyxl.styles import Border, Side
+
+        target = self._target_xlsx([
+            ["姓名", "工号"], ["旧人", "E000"],
+        ], "styled_empty.xlsx")
+        workbook = load_workbook(target)
+        side = Side(style="thin")
+        workbook.active["A600"].border = Border(bottom=side)
+        workbook.active["B600"].border = Border(bottom=side)
+        workbook.save(target)
+        workbook.close()
+
+        report = fill_from_text(TextFillRequest(
+            records=[{"姓名": "新人", "工号": "E999"}],
+            target_path=target, output_path=target, append=True,
+        ))
+        self.assertEqual(report.written, 1)
+        result = load_workbook(target)
+        sheet = result.active
+        self.assertEqual([sheet["A3"].value, sheet["B3"].value],
+                         ["新人", "E999"])
+        self.assertIsNone(sheet["A600"].value)
+        result.close()
+
+
 if __name__ == "__main__":
     unittest.main()

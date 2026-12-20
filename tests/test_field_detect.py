@@ -60,6 +60,10 @@ class DetectFieldsTests(unittest.TestCase):
         self.assertEqual(
             split_positional_row("张三\t13800138000\t市场部"),
             ["张三", "13800138000", "市场部"])
+        # Trailing blank columns are still part of the copied row.
+        self.assertEqual(
+            split_positional_row("张三\t13800138000\t"),
+            ["张三", "13800138000", ""])
         # A two-column label/value dump is handled by the label scanner.
         self.assertIsNone(split_positional_row("姓名\t张三\t手机\t13800138000"))
         self.assertIsNone(split_positional_row("电话\t13800138000"))

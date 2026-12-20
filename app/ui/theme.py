@@ -640,6 +640,14 @@ def build_stylesheet() -> str:
         background: transparent;
         border: none;
     }}
+    QScrollArea#TabScroll {{
+        background: transparent;
+        border: none;
+    }}
+    QScrollArea#TabScroll > QWidget > QWidget,
+    QWidget#TabForm {{
+        background: transparent;
+    }}
     QWidget#PanelBody {{
         background: transparent;
     }}
@@ -686,6 +694,28 @@ def build_stylesheet() -> str:
     QMenu::item:selected {{
         background: {ACCENT_SOFT};
         color: {ACCENT};
+    }}
+    /* Keyboard focus must stay visible even on ghost / icon buttons whose
+       normal rule resets the border to transparent.  Keep these rules last so
+       they win over the per-widget styling above. */
+    QPushButton:focus {{
+        border: 2px solid {ACCENT};
+    }}
+    QPushButton[role="ghost"]:focus,
+    QPushButton[role="outline"]:focus,
+    QPushButton[role="danger"]:focus,
+    QToolButton#CardToggle:focus {{
+        border: 2px solid {ACCENT};
+    }}
+    QToolButton#PanelHeaderButton:focus,
+    QToolButton#PanelDetectButton:focus,
+    QToolButton#PanelGreenButton:focus,
+    QToolButton#PanelGreenOutline:focus,
+    QToolButton#RowCopyButton:focus,
+    QToolButton#RowDeleteButton:focus,
+    QToolButton#PanelGhostButton:focus,
+    QToolButton#PanelGhostDanger:focus {{
+        border: 2px solid #F59E0B;
     }}
     QToolTip {{
         background: {TEXT_STRONG};

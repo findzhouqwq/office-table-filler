@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem,
-                               QPushButton, QSpinBox, QSplitter, QTabWidget,
-                               QTableWidget, QTableWidgetItem, QTextEdit,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QFrame, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPushButton, QScrollArea, QSpinBox, QSplitter,
+                               QTabWidget, QTableWidget, QTableWidgetItem,
+                               QTextEdit, QVBoxLayout, QWidget)
 
 from ..core import templates
 from ..core.data_io import load_docx, load_pptx
@@ -75,17 +75,23 @@ class CrossTab(QWidget):
         self._warnings: list[str] = []
         self._pending_run = False
         self._pending_reload = False
+        self._pending_request: CrossFillRequest | None = None
         self._build()
 
     def _build(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
+        self._form = QWidget()
+        self._form.setObjectName("TabForm")
+        form_root = QVBoxLayout(self._form)
+        form_root.setContentsMargins(0, 0, 0, 0)
+        form_root.setSpacing(12)
 
         self.template_bar = TemplateBar("cross")
         self.template_bar.save_requested.connect(self._save_template)
         self.template_bar.load_requested.connect(self._load_template)
-        root.addWidget(self.template_bar)
+        form_root.addWidget(self.template_bar)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -191,7 +197,7 @@ class CrossTab(QWidget):
         rgrid.addWidget(tgt, 1)
         splitter.addWidget(right)
         splitter.setSizes([560, 460])
-        root.addWidget(splitter, 2)
+        form_root.addWidget(splitter, 2)
 
         map_card = Card("字段映射", "源字段 → 目标位置")
         self.mapping_table = TargetTable()
@@ -202,7 +208,19 @@ class CrossTab(QWidget):
             self.mapping_table.currentRow())))
         mbtns.addStretch(1)
         map_card.body.addLayout(mbtns)
-        root.addWidget(map_card, 2)
+        form_root.addWidget(map_card, 2)
+
+        # At 1100x680 the fixed cards used to be squeezed below their minimum
+        # heights and their contents overlapped.  Let the editing area scroll
+        # as one page; the action bar and report remain visible below it.
+        self._scroll = QScrollArea()
+        self._scroll.setObjectName("TabScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setWidget(self._form)
+        root.addWidget(self._scroll, 1)
 
         self.validate_btn = QPushButton("预览 / 校验")
         self.validate_btn.clicked.connect(self._preview_run)
@@ -251,6 +269,8 @@ class CrossTab(QWidget):
         """Drop the loaded table so the preview matches the current file list."""
         # Bumping the sequence discards any load that is still in flight.
         self._load_seq += 1
+        self._pending_run = False
+        self._pending_request = None
         self.headers = []
         self.records = []
         self._preview_rows = []
@@ -398,16 +418,20 @@ class CrossTab(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.run_btn.setEnabled(not busy)
         self.validate_btn.setEnabled(not busy)
+        if hasattr(self, "_form"):
+            self._form.setEnabled(not busy)
 
-    def _run(self) -> None:
+    def _run(self, request: CrossFillRequest | bool | None = None) -> None:
         if running_workers(self):
             self.status_label.setText("上一个任务还在运行，请稍候…")
             return
-        request = self._build_request()
+        if not isinstance(request, CrossFillRequest):
+            request = self._build_request()
         if request is None:
             return
         # A manual run satisfies a run queued from the preview dialog.
         self._pending_run = False
+        self._pending_request = None
         self._set_busy(True)
         self.status_label.setText("正在跨文件填表…")
         worker = start_worker(
@@ -435,18 +459,20 @@ class CrossTab(QWidget):
             self,
             lambda progress=None, should_stop=lambda: False: build_cross_preview(
                 request, should_stop=should_stop),
-            on_done=self._on_preview_result, on_fail=self._on_preview_failed,
+            on_done=lambda result: self._on_preview_result(request, result),
+            on_fail=self._on_preview_failed,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
             self._set_busy(False)
             self.status_label.setText("上一个任务还在运行，请稍候…")
 
-    def _on_preview_result(self, result) -> None:
+    def _on_preview_result(self, request: CrossFillRequest, result) -> None:
         self.status_label.setText(
             f"预览完成：{result.total_rows} 行源数据，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
             self._pending_run = True
+            self._pending_request = request
             self._drain_pending()
 
     def _on_preview_failed(self, message: str) -> None:
@@ -490,7 +516,9 @@ class CrossTab(QWidget):
             return
         if self._pending_run:
             self._pending_run = False
-            QTimer.singleShot(0, self._run)
+            request = self._pending_request
+            self._pending_request = None
+            QTimer.singleShot(0, lambda req=request: self._run(req))
 
     # -- templates ---------------------------------------------------------
     def _template_data(self) -> dict:
@@ -548,4 +576,7 @@ class CrossTab(QWidget):
         self.status_label.setText(f"已应用模板：{name}")
 
     def on_before_close(self) -> bool:
+        self._pending_run = False
+        self._pending_reload = False
+        self._pending_request = None
         return stop_workers(self)

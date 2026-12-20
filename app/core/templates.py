@@ -22,7 +22,7 @@ import sys
 from dataclasses import dataclass, field
 
 from .errors import DataError
-from .safeio import write_json
+from .safeio import backup_file, write_json
 
 SCHEMA_VERSION = 1
 KINDS = ("image", "text", "cross")
@@ -121,8 +121,8 @@ class Template:
             name=name,
             kind=kind,
             data=data,
-            created=payload.get("created", ""),
-            updated=payload.get("updated", ""),
+            created=str(payload.get("created") or ""),
+            updated=str(payload.get("updated") or ""),
             version=version or SCHEMA_VERSION,
             path=path,
         )
@@ -160,6 +160,14 @@ def save_template(name: str, kind: str, data: dict, overwrite: bool = True) -> T
             version = existing.version or version
         except DataError:
             pass
+        # Saving over an existing template must not destroy the previous
+        # version silently.  Keep timestamped copies outside the scanned kind
+        # folder so they never appear as extra entries in the template picker.
+        try:
+            backup_file(path, backup_dir=os.path.join(
+                templates_root(), "backups", kind))
+        except OSError as exc:
+            raise DataError(f"无法备份旧模板：{exc}") from exc
     payload = {
         "schema": version,
         "name": name,
@@ -202,7 +210,7 @@ def list_templates(kind: str = "") -> list[Template]:
             # whole app from starting; just show the other kinds.
             continue
         for entry in entries:
-            if not entry.lower().endswith(".json"):
+            if not entry.lower().endswith(".json") or ".bak-" in entry:
                 continue
             path = os.path.join(directory, entry)
             try:
@@ -240,7 +248,8 @@ def export_template(name: str, kind: str, destination: str) -> str:
     return destination
 
 
-def import_template(source: str, kind: str = "", name: str = "") -> Template:
+def import_template(source: str, kind: str = "", name: str = "",
+                    overwrite: bool = False) -> Template:
     """Import a template JSON file and store it under the given/its own name."""
     if not os.path.isfile(source):
         raise DataError(f"模板文件不存在：{source}")
@@ -248,4 +257,5 @@ def import_template(source: str, kind: str = "", name: str = "") -> Template:
     if kind:
         template.kind = _check_kind(kind)
     template.name = validate_name(name or template.name)
-    return save_template(template.name, template.kind, template.data, overwrite=True)
+    return save_template(template.name, template.kind, template.data,
+                         overwrite=overwrite)

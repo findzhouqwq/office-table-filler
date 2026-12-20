@@ -35,7 +35,34 @@ def wait_until(predicate, timeout=10.0):
     return predicate()
 
 
-class GuiSmokeTests(unittest.TestCase):
+class _CleanQtTestCase(unittest.TestCase):
+    """Delete top-level test widgets and drain Qt events after every test.
+
+    ``QWidget.close()`` only hides a top-level widget.  Tests create tabs and
+    dialogs without a parent, so leaving them to Python GC kept thousands of
+    live QObjects until interpreter shutdown, where PySide6 could access
+    freed C++ objects (the test process crashed after printing OK).
+    """
+
+    def tearDown(self):
+        import gc
+        from PySide6.QtCore import QEvent
+        app = QApplication.instance()
+        if app is None:
+            return
+        for widget in list(app.topLevelWidgets()):
+            try:
+                widget.close()
+                widget.deleteLater()
+            except RuntimeError:
+                pass
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+        gc.collect()
+        QApplication.processEvents()
+
+
+class GuiSmokeTests(_CleanQtTestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication(sys.argv)
@@ -361,7 +388,7 @@ class GuiSmokeTests(unittest.TestCase):
         win.close()
 
 
-class WorkerLifecycleTests(unittest.TestCase):
+class WorkerLifecycleTests(_CleanQtTestCase):
     """A running QThread must be cancelled and awaited, never destroyed."""
 
     @classmethod
@@ -437,7 +464,7 @@ class WorkerLifecycleTests(unittest.TestCase):
             win.close()
 
 
-class UiInteractionRegressionTests(unittest.TestCase):
+class UiInteractionRegressionTests(_CleanQtTestCase):
     """Regressions for interaction bugs found while auditing the UI layer."""
 
     @classmethod
@@ -1104,6 +1131,472 @@ class UiInteractionRegressionTests(unittest.TestCase):
         self.assertFalse(overlay._dragging)
         self.assertIsNone(overlay._current)
         overlay.close()
+
+    # -- request freezing / source-state consistency ------------------------
+    def test_text_preview_executes_the_exact_request_that_was_shown(self):
+        import threading
+
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        import app.ui.text_tab as text_tab_module
+        from app.core.models import FieldMapping, FillReport
+        from app.core.preview import PreviewResult
+        from app.core.validation import ValidationResult
+        from app.ui.text_tab import TextTab
+
+        started = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def slow_preview(request, should_stop=None):
+            started.set()
+            release.wait(2)
+            return PreviewResult(title="预览", summary="s", total_rows=1,
+                                 issues=ValidationResult())
+
+        def fake_fill(request, should_stop=None):
+            executed.append(request)
+            return FillReport(title="文字填表")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(path)
+            tab = TextTab()
+            original_preview = text_tab_module.build_text_preview
+            original_fill = text_tab_module.fill_from_text
+            original_show = text_tab_module.show_preview
+            text_tab_module.build_text_preview = slow_preview
+            text_tab_module.fill_from_text = fake_fill
+            text_tab_module.show_preview = lambda parent, result: True
+            try:
+                tab.target_edit.setText(str(path))
+                tab.output_edit.setText(str(path))
+                tab.sheet_combo.addItems(["S"])
+                tab.records = [{"姓名": "张三", "工号": "E001"}]
+                tab.plan_table.load([FieldMapping(target="A", source="姓名")])
+                tab._preview_run()
+                self.assertTrue(started.wait(2))
+                self.assertFalse(tab._form.isEnabled())
+                # Simulate any state drift while the preview thread is busy.
+                tab.plan_table.load([FieldMapping(target="B", source="姓名")])
+                release.set()
+                self.assertTrue(wait_until(lambda: bool(executed), timeout=5))
+                self.assertEqual(executed[0].column_plan[0].target, "A")
+                self.assertTrue(wait_until(lambda: tab._form.isEnabled()))
+            finally:
+                release.set()
+                text_tab_module.build_text_preview = original_preview
+                text_tab_module.fill_from_text = original_fill
+                text_tab_module.show_preview = original_show
+                tab.close()
+
+    def test_cross_preview_executes_the_exact_request_that_was_shown(self):
+        import threading
+
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import app.ui.cross_tab as cross_tab_module
+        from app.core.models import FillReport, MappingEntry, TargetRef
+        from app.core.preview import PreviewResult
+        from app.core.validation import ValidationResult
+        from app.ui.cross_tab import CrossTab
+
+        started = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def slow_preview(request, should_stop=None):
+            started.set()
+            release.wait(2)
+            return PreviewResult(title="预览", summary="s", total_rows=1,
+                                 issues=ValidationResult())
+
+        def fake_fill(request, should_stop=None):
+            executed.append(request)
+            return FillReport(title="跨文件填表")
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.csv"
+            source.write_text("姓名\n张三\n", encoding="utf-8-sig")
+            target = Path(directory) / "target.xlsx"
+            target.write_bytes(b"placeholder")
+            cross = CrossTab()
+            original_preview = cross_tab_module.build_cross_preview
+            original_fill = cross_tab_module.fill_cross_files
+            original_show = cross_tab_module.show_preview
+            cross_tab_module.build_cross_preview = slow_preview
+            cross_tab_module.fill_cross_files = fake_fill
+            cross_tab_module.show_preview = lambda parent, result: True
+            try:
+                cross.source_list.addItem(str(source))
+                cross.target_list.addItem(str(target))
+                cross.mapping_table.load([MappingEntry(
+                    source="姓名", target=TargetRef(kind="xlsx_cell", cell="A2"))])
+                cross._preview_run()
+                self.assertTrue(started.wait(2))
+                self.assertFalse(cross._form.isEnabled())
+                cross.mapping_table.load([MappingEntry(
+                    source="姓名", target=TargetRef(kind="xlsx_cell", cell="B2"))])
+                release.set()
+                self.assertTrue(wait_until(lambda: bool(executed), timeout=5))
+                self.assertEqual(executed[0].mappings[0].target.cell, "A2")
+                self.assertTrue(wait_until(lambda: cross._form.isEnabled()))
+            finally:
+                release.set()
+                cross_tab_module.build_cross_preview = original_preview
+                cross_tab_module.fill_cross_files = original_fill
+                cross_tab_module.show_preview = original_show
+                cross.close()
+
+    def test_image_preview_executes_the_exact_request_that_was_shown(self):
+        import threading
+
+        import app.core.filler as filler_module
+        import app.ui.image_tab as image_tab_module
+        from app.core.models import FillReport
+        from app.core.preview import PreviewResult
+        from app.core.validation import ValidationResult
+        from app.ui.image_tab import ImageTab
+
+        started = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def slow_preview(request, ocr_engine=None, should_stop=None):
+            started.set()
+            release.wait(2)
+            return PreviewResult(title="预览", summary="s", total_rows=1,
+                                 issues=ValidationResult())
+
+        def fake_fill(request, ocr_engine=None, should_stop=None):
+            executed.append(request)
+            return FillReport(title="图片识别批量填表")
+
+        tab = ImageTab()
+        original_preview = image_tab_module.build_image_preview
+        original_engine = image_tab_module.ocr_module.get_ocr_engine
+        original_fill = filler_module.fill_from_images
+        original_show = image_tab_module.show_preview
+        image_tab_module.build_image_preview = slow_preview
+        image_tab_module.ocr_module.get_ocr_engine = lambda prefer="auto": object()
+        filler_module.fill_from_images = fake_fill
+        image_tab_module.show_preview = lambda parent, result: True
+        try:
+            tab.image_list.addItem("invoice.png")
+            tab.target_edit.setText("target.xlsx")
+            tab.output_edit.setText("target.xlsx")
+            tab._preview_run()
+            self.assertTrue(started.wait(2))
+            self.assertFalse(tab._form.isEnabled())
+            tab.anchor_edit.setText("C3")
+            release.set()
+            self.assertTrue(wait_until(lambda: bool(executed), timeout=5))
+            self.assertEqual(executed[0].anchor, "A1")
+            self.assertTrue(wait_until(lambda: tab._form.isEnabled()))
+        finally:
+            release.set()
+            image_tab_module.build_image_preview = original_preview
+            image_tab_module.ocr_module.get_ocr_engine = original_engine
+            filler_module.fill_from_images = original_fill
+            image_tab_module.show_preview = original_show
+            tab.close()
+
+    def test_image_fields_mode_without_mapping_keeps_extracted_fields(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook, load_workbook
+
+        from app.core.filler import fill_from_images
+        from app.core.ocr import ManualOcrEngine
+        from app.core.preview import build_image_preview
+        from app.ui.image_tab import ImageTab
+
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(target)
+            tab = ImageTab()
+            try:
+                tab.mode_combo.setCurrentIndex(1)
+                image = Path(directory) / "invoice.png"
+                from PIL import Image
+                Image.new("RGB", (16, 16), "white").save(image)
+                tab.image_list.addItem(str(image))
+                tab.target_edit.setText(str(target))
+                tab.output_edit.setText(str(target))
+                tab.sheet_combo.addItems(["Sheet"])
+                request = tab._build_request()
+                self.assertEqual(request.mode, "fields")
+                self.assertEqual(request.column_plan, [])
+                engine = ManualOcrEngine([], text="姓名：张三\n工号：E001")
+                preview = build_image_preview(request, ocr_engine=engine)
+                self.assertTrue(preview.ok, preview.issues.to_text())
+                self.assertEqual(preview.rows, [["张三", "E001"]])
+                fill_from_images(request, ocr_engine=engine)
+                sheet = load_workbook(target).active
+                self.assertEqual([sheet["A2"].value, sheet["B2"].value],
+                                 ["张三", "E001"])
+            finally:
+                tab.close()
+
+    def test_rule_table_round_trips_line_and_word_positions(self):
+        from app.core.models import ExtractionRule
+        from app.ui.mapping_widgets import RuleTable
+
+        table = RuleTable()
+        try:
+            table.load([
+                ExtractionRule(field="姓名", pattern_type="line", position=2),
+                ExtractionRule(field="词语", pattern_type="word", position=1),
+            ])
+            self.assertEqual([rule.position for rule in table.to_rules()], [2, 1])
+            table.cellWidget(0, 6).setValue(4)
+            self.assertEqual(table.to_rules()[0].position, 4)
+            table.add_row()
+            table.setItem(2, 0, table.item(0, 0).clone())
+            table.cellWidget(2, 1).setCurrentText("line")
+            table.cellWidget(2, 6).setValue(3)
+            self.assertEqual(table.to_rules()[2].position, 3)
+        finally:
+            table.close()
+
+    def test_text_paste_is_an_explicit_source_and_templates_clear_old_text(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        from app.core.preview import build_text_preview
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(target)
+            tab = TextTab()
+            try:
+                tab.target_edit.setText(str(target))
+                tab.output_edit.setText(str(target))
+                tab.sheet_combo.addItems(["S"])
+                tab.headers = ["姓名", "工号"]
+                tab.records = [{"姓名": "张三", "工号": "E001"}]
+                tab.source_tabs.setCurrentIndex(2)
+                tab.text_edit.setPlainText("姓名：李四\n工号：E002")
+                request = tab._build_request()
+                self.assertEqual(request.records, [])
+                preview = build_text_preview(request)
+                self.assertTrue(preview.ok, preview.issues.to_text())
+                self.assertEqual(preview.rows[0][:2], ["李四", "E002"])
+
+                tab._apply_template_data({
+                    "target_path": str(target),
+                    "output_path": str(target),
+                    "sources": [],
+                    "sheet": "S",
+                })
+                request = tab._build_request()
+                self.assertEqual(request.text, "")
+                self.assertEqual(request.records, [])
+                self.assertEqual(tab.source_tabs.currentIndex(), 0)
+            finally:
+                tab.close()
+
+    def test_image_template_with_unknown_engine_falls_back_to_auto(self):
+        from app.ui.image_tab import ImageTab
+
+        tab = ImageTab()
+        try:
+            tab.engine_combo.addItem("旧引擎")
+            tab.engine_combo.setCurrentText("旧引擎")
+            tab._apply_template_data({"ocr_engine": "不存在的引擎", "mode": 0})
+            self.assertEqual(tab.engine_combo.currentText(), "自动")
+        finally:
+            tab.close()
+
+    def test_image_preview_selection_change_discards_old_ocr_result(self):
+        import threading
+
+        import app.ui.image_tab as image_tab_module
+        from app.ui.image_tab import ImageTab
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_preview(path, *args, **kwargs):
+            started.set()
+            release.wait(2)
+            return {"path": path, "engine": "测试", "words": [], "rows": 1,
+                    "cols": 1, "matrix": [["A的结果"]], "elapsed": 0.1}
+
+        original_preview = image_tab_module.preview_image
+        image_tab_module.preview_image = slow_preview
+        tab = ImageTab()
+        try:
+            tab.image_list.addItem("A.png")
+            tab.image_list.addItem("B.png")
+            tab.image_list.setCurrentRow(0)
+            tab._preview()
+            self.assertTrue(started.wait(2))
+            tab.image_list.setCurrentRow(1)
+            release.set()
+            self.assertTrue(wait_until(lambda: tab.worker is None))
+            self.assertEqual(tab.preview_table.rowCount(), 0)
+            self.assertNotIn("A的结果", tab.status_label.text())
+        finally:
+            release.set()
+            image_tab_module.preview_image = original_preview
+            tab.close()
+
+    def test_cross_minimum_window_uses_scroll_instead_of_clipping(self):
+        from app.ui.main_window import MainWindow
+        from app.ui.theme import apply_theme
+
+        apply_theme(self.app)
+        win = MainWindow()
+        try:
+            win.resize(1100, 680)
+            win.show()
+            win.tabs.setCurrentIndex(2)
+            cross = win.tabs.widget(2)
+            for _ in range(5):
+                QApplication.processEvents()
+            self.assertGreater(cross._scroll.verticalScrollBar().maximum(), 0)
+            for page in (win.tabs.widget(0), win.tabs.widget(1), cross):
+                self.assertTrue(page._form.isEnabled())
+        finally:
+            win.close()
+
+    def test_text_load_target_opens_the_workbook_only_once(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from openpyxl import Workbook
+
+        import app.core.spreadsheet as spreadsheet_module
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "S"
+            workbook.active.append(["姓名", "工号"])
+            workbook.save(path)
+            calls = []
+            real_open = spreadsheet_module.open_for_reading
+
+            def counting_open(open_path, *args, **kwargs):
+                calls.append(open_path)
+                return real_open(open_path, *args, **kwargs)
+
+            spreadsheet_module.open_for_reading = counting_open
+            tab = TextTab()
+            try:
+                tab.target_edit.setText(str(path))
+                tab._load_target(str(path))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(tab.target_header_edit.toPlainText(), "姓名、工号")
+            finally:
+                spreadsheet_module.open_for_reading = real_open
+                tab.close()
+
+    # -- side panel data integrity -----------------------------------------
+    def test_side_panel_explicit_tab_row_replaces_all_old_values(self):
+        from app.ui.side_panel import SidePanel
+
+        headers = ["姓名", "联系电话", "电子邮箱", "部门"]
+        panel = SidePanel()
+        try:
+            panel.headers_provider = lambda: list(headers)
+            panel.set_fields_from_headers(headers)
+            for row, value in zip(panel._rows, ["旧人", "旧电话", "old@example.com", "旧部门"]):
+                row.value_edit.setText(value)
+            QApplication.clipboard().setText(
+                "张三\t13800138000\tzhang@example.com\t")
+            panel.detect_clipboard()
+            self.assertEqual(panel.fields(), [
+                ("姓名", "张三"),
+                ("联系电话", "13800138000"),
+                ("电子邮箱", "zhang@example.com"),
+                ("部门", ""),
+            ])
+            self.assertIn("替换全部旧值", panel.status_label.text())
+        finally:
+            panel.hide_panel()
+
+    def test_side_panel_short_row_pads_missing_columns_with_blanks(self):
+        from app.ui.side_panel import SidePanel
+
+        headers = ["姓名", "联系电话", "电子邮箱", "部门"]
+        panel = SidePanel()
+        try:
+            panel.headers_provider = lambda: list(headers)
+            panel.set_fields_from_headers(headers)
+            for row, value in zip(panel._rows, ["旧人", "旧电话", "old@example.com", "旧部门"]):
+                row.value_edit.setText(value)
+            QApplication.clipboard().setText("张三\t13800138000")
+            panel.detect_clipboard()
+            self.assertEqual([value for _, value in panel.fields()],
+                             ["张三", "13800138000", "", ""])
+        finally:
+            panel.hide_panel()
+
+    def test_side_panel_refuses_duplicate_manual_fields(self):
+        import app.core.field_detect as field_detect_module
+        from app.ui.side_panel import SidePanel
+
+        panel = SidePanel()
+        original = field_detect_module.append_fields
+        field_detect_module.append_fields = lambda *args, **kwargs: self.fail(
+            "duplicate field names must not write a row")
+        try:
+            panel._clear_rows()
+            panel.add_field("姓名", "甲", save=False)
+            panel.add_field("姓名", "乙", save=False)
+            panel.add_field("姓名", "丙", save=False)
+            panel.target_provider = lambda: {
+                "path": "target.xlsx", "sheet": "", "header_row": 1,
+                "output_path": ""}
+            panel.fill_target()
+            self.assertIn("字段名重复", panel.status_label.text())
+        finally:
+            field_detect_module.append_fields = original
+            panel.hide_panel()
+
+    def test_side_panel_waits_for_main_window_workers_before_writing(self):
+        import app.core.field_detect as field_detect_module
+        import app.ui.side_panel as side_panel_module
+        from app.ui.side_panel import SidePanel
+
+        panel = SidePanel()
+        original = field_detect_module.append_fields
+        original_confirm = side_panel_module.confirm
+        field_detect_module.append_fields = lambda *args, **kwargs: self.fail(
+            "must not write while a main-window worker is running")
+        side_panel_module.confirm = lambda *args, **kwargs: True
+        try:
+            panel.set_fields_from_headers(["姓名"])
+            panel._rows[0].value_edit.setText("张三")
+            panel.target_provider = lambda: {
+                "path": "target.xlsx", "sheet": "", "header_row": 1,
+                "output_path": ""}
+            panel.busy_provider = lambda: True
+            panel.fill_target()
+            self.assertIn("主界面还有任务在运行", panel.status_label.text())
+        finally:
+            field_detect_module.append_fields = original
+            side_panel_module.confirm = original_confirm
+            panel.hide_panel()
 
 
 if __name__ == "__main__":

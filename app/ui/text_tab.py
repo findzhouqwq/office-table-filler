@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QPushButton, QSpinBox,
-                               QSplitter, QTabWidget, QTableWidget,
-                               QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGroupBox,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QPushButton,
+                               QScrollArea, QSpinBox, QSplitter, QTabWidget,
+                               QTableWidget, QTableWidgetItem, QTextEdit,
+                               QVBoxLayout, QWidget)
 
 from ..core import templates
 from ..core.errors import AppError
@@ -41,6 +42,7 @@ class TextTab(QWidget):
         self._warnings: list[str] = []
         self._pending_run = False
         self._pending_reload = False
+        self._pending_request: TextFillRequest | None = None
         self._target_loading = False
         self._build()
 
@@ -48,11 +50,19 @@ class TextTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
+        # Keep the editor usable at the minimum window size: the form scrolls
+        # instead of squeezing controls on top of each other.  The run bar and
+        # report remain fixed at the bottom.
+        self._form = QWidget()
+        self._form.setObjectName("TabForm")
+        form_root = QVBoxLayout(self._form)
+        form_root.setContentsMargins(0, 0, 0, 0)
+        form_root.setSpacing(12)
 
         self.template_bar = TemplateBar("text")
         self.template_bar.save_requested.connect(self._save_template)
         self.template_bar.load_requested.connect(self._load_template)
-        root.addWidget(self.template_bar)
+        form_root.addWidget(self.template_bar)
 
         # ---- target ----
         target = Card("目标表格", "选择要写入的 Excel 文件")
@@ -89,7 +99,7 @@ class TextTab(QWidget):
         row4.addWidget(self.clear_box)
         row4.addStretch(1)
         tgrid.addLayout(row4)
-        root.addWidget(target)
+        form_root.addWidget(target)
 
         # Keeping the target headers in sync with the chosen sheet / header row
         # is what makes 「按同名表头自动生成」 and the side panel's 「读取表头」
@@ -183,7 +193,16 @@ class TextTab(QWidget):
         rgrid.addWidget(plan_card, 1)
         splitter.addWidget(right)
         splitter.setSizes([560, 460])
-        root.addWidget(splitter, 3)
+        form_root.addWidget(splitter, 1)
+
+        self._scroll = QScrollArea()
+        self._scroll.setObjectName("TabScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setWidget(self._form)
+        root.addWidget(self._scroll, 1)
 
         self.validate_btn = QPushButton("预览 / 校验")
         self.validate_btn.clicked.connect(self._preview_run)
@@ -218,7 +237,20 @@ class TextTab(QWidget):
             self.sheet_combo.clear()
             self.target_header_edit.clear()
             eng = open_for_reading(path)
-            self.sheet_combo.addItems(eng.sheets())
+            sheets = eng.sheets()
+            self.sheet_combo.addItems(sheets)
+            # Read the first selected sheet's header with the same handle.
+            # Opening the workbook a second time synchronously made large
+            # templates visibly freeze twice while selecting a target.
+            if sheets:
+                sheet = sheets[0]
+                _, max_col = eng.dims(sheet)
+                header_row = max(1, self.header_spin.value())
+                row = eng.read_block(sheet, header_row, 1,
+                                     header_row, max_col)
+                headers = [value for value in (
+                    clean_text(cell) for cell in (row[0] if row else [])) if value]
+                self.target_header_edit.setPlainText("、".join(headers))
         except Exception as exc:
             show_error(self, "无法读取表格", str(exc))
             return
@@ -226,7 +258,6 @@ class TextTab(QWidget):
             if eng is not None:
                 eng.close()
             self._target_loading = False
-        self._refresh_target_headers(path)
 
     def _schedule_header_refresh(self, *_args) -> None:
         if self._target_loading or not self.target_edit.text().strip():
@@ -296,6 +327,9 @@ class TextTab(QWidget):
         self._load_sources()
 
     def _load_sources(self) -> None:
+        # Any source-list change supersedes a run queued by an older preview.
+        self._pending_run = False
+        self._pending_request = None
         paths = self._sources()
         self._load_seq += 1
         sequence = self._load_seq
@@ -386,6 +420,19 @@ class TextTab(QWidget):
     def _build_request(self) -> TextFillRequest:
         text = self.text_edit.toPlainText()
         records = list(self.records)
+        uses_pasted_text = self.source_tabs.currentIndex() == 2
+        if uses_pasted_text:
+            # The editable text tab is the active source.  Passing the old
+            # file records too used to let the core silently ignore the text
+            # the user had just typed.
+            records = []
+        elif records:
+            text = ""
+        else:
+            # If the user typed text and switched back to another source tab
+            # while no file data is loaded, the pasted text is still the only
+            # available source and remains usable.
+            pass
         return TextFillRequest(
             text=text,
             records=records,
@@ -401,12 +448,18 @@ class TextTab(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.run_btn.setEnabled(not busy)
         self.validate_btn.setEnabled(not busy)
+        # Freeze every input while preview/execution is in flight.  Otherwise
+        # the user can change a mapping/target mid-preview and accepting the
+        # dialog would silently execute a configuration that was never shown.
+        if hasattr(self, "_form"):
+            self._form.setEnabled(not busy)
 
-    def _run(self) -> None:
+    def _run(self, request: TextFillRequest | bool | None = None) -> None:
         if running_workers(self):
             self.status_label.setText("上一个任务还在运行，请稍候…")
             return
-        request = self._build_request()
+        if not isinstance(request, TextFillRequest):
+            request = self._build_request()
         if not request.target_path:
             show_error(self, "缺少目标", "请选择目标表格。")
             return
@@ -415,6 +468,7 @@ class TextTab(QWidget):
             return
         # A manual run satisfies a run queued from the preview dialog.
         self._pending_run = False
+        self._pending_request = None
         self._set_busy(True)
         self.status_label.setText("正在填表…")
         worker = start_worker(
@@ -446,18 +500,20 @@ class TextTab(QWidget):
             self,
             lambda progress=None, should_stop=lambda: False: build_text_preview(
                 request, should_stop=should_stop),
-            on_done=self._on_preview_result, on_fail=self._on_preview_failed,
+            on_done=lambda result: self._on_preview_result(request, result),
+            on_fail=self._on_preview_failed,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
             self._set_busy(False)
             self.status_label.setText("上一个任务还在运行，请稍候…")
 
-    def _on_preview_result(self, result) -> None:
+    def _on_preview_result(self, request: TextFillRequest, result) -> None:
         self.status_label.setText(
             f"预览完成：{result.total_rows} 行，"
             f"{len(result.issues.errors)} 个错误 / {len(result.issues.warnings)} 个提示。")
         if show_preview(self, result):
             self._pending_run = True
+            self._pending_request = request
             self._drain_pending()
 
     def _on_preview_failed(self, message: str) -> None:
@@ -501,7 +557,9 @@ class TextTab(QWidget):
             return
         if self._pending_run:
             self._pending_run = False
-            QTimer.singleShot(0, self._run)
+            request = self._pending_request
+            self._pending_request = None
+            QTimer.singleShot(0, lambda req=request: self._run(req))
 
     # -- templates ---------------------------------------------------------
     def _template_data(self) -> dict:
@@ -520,6 +578,11 @@ class TextTab(QWidget):
         self.source_list.clear()
         for path in data.get("sources") or []:
             self.source_list.addItem(QListWidgetItem(path))
+        # A template never carries old pasted text; leaving the previous text
+        # in the editor would make it become the active dataset for the new
+        # target once the empty file list finishes loading.
+        self.text_edit.clear()
+        self.source_tabs.setCurrentIndex(0)
         target = data.get("target_path") or ""
         if target:
             self.target_edit.setText(target)
@@ -580,4 +643,8 @@ class TextTab(QWidget):
         self.status_label.setText(f"已应用模板：{name}")
 
     def on_before_close(self) -> bool:
+        self._pending_run = False
+        self._pending_reload = False
+        self._pending_request = None
+        self._header_timer.stop()
         return stop_workers(self)

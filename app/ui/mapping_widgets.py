@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHeaderView,
-                               QTableWidget, QTableWidgetItem, QWidget)
+                               QSpinBox, QTableWidget, QTableWidgetItem,
+                               QWidget)
 
 from ..core.models import ExtractionRule, FieldMapping
 
@@ -33,7 +34,8 @@ class _BaseTable(QTableWidget):
 class RuleTable(_BaseTable):
     """Edit :class:`ExtractionRule` objects."""
 
-    HEADERS = ["字段名", "提取方式", "规则内容", "默认值", "转换", "必填"]
+    HEADERS = ["字段名", "提取方式", "规则内容", "默认值", "转换", "必填",
+               "位置（0 起）"]
     TYPES = ["label", "keyword", "regex", "line", "word", "grid"]
     TRANSFORMS = ["text", "raw", "upper", "lower", "title", "number", "strip"]
 
@@ -46,6 +48,7 @@ class RuleTable(_BaseTable):
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.verticalHeader().setVisible(False)
         self._emit()
 
@@ -66,6 +69,7 @@ class RuleTable(_BaseTable):
             tf.currentTextChanged.connect(lambda _: self._emit())
             self.setCellWidget(row, 4, tf)
             self._text(row, 5, "是" if rule.required else "")
+            self.setCellWidget(row, 6, self._position_spin(rule.position))
         self._emit()
 
     def to_rules(self) -> list[ExtractionRule]:
@@ -76,6 +80,7 @@ class RuleTable(_BaseTable):
                 continue
             combo = self.cellWidget(row, 1)
             tf = self.cellWidget(row, 4)
+            pos = self.cellWidget(row, 6)
             rules.append(ExtractionRule(
                 field=field,
                 pattern_type=combo.currentText() if combo else "label",
@@ -83,6 +88,7 @@ class RuleTable(_BaseTable):
                 default=self._value(row, 3),
                 transform=tf.currentText() if tf else "text",
                 required=self._value(row, 5) == "是",
+                position=pos.value() if pos else 0,
             ))
         return rules
 
@@ -102,7 +108,16 @@ class RuleTable(_BaseTable):
         tf = QComboBox()
         tf.addItems(self.TRANSFORMS)
         self.setCellWidget(self.rowCount() - 1, 4, tf)
+        self.setCellWidget(self.rowCount() - 1, 6, self._position_spin(0))
         self._emit()
+
+    def _position_spin(self, value: int = 0) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(0, 9999)
+        spin.setValue(max(0, int(value)))
+        spin.setToolTip("第几项（从 0 开始）：仅「行号 line」和「分词 word」使用")
+        spin.valueChanged.connect(lambda _: self._emit())
+        return spin
 
     def remove_row(self, row: int) -> None:
         if 0 <= row < self.rowCount():

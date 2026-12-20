@@ -22,6 +22,7 @@ from .table_detect import build_grid_from_ocr, cluster_words_to_grid
 from .utils import apply_transform, clean_text, norm_header
 from .mapping import (duplicate_headers, extract_fields, extract_ocr_fields,
                       parse_labeled_lines, resolve_column)
+from .field_detect import avoid_merged_rows, last_data_row
 from .data_io import TableData, load_table
 from . import pdf_io
 from .safeio import save_with_backup
@@ -112,13 +113,22 @@ def split_anchor(anchor: str) -> tuple[int, int]:
 
 
 def _append_start_row(engine: OpenpyxlEngine, sheet: str) -> int:
-    max_row, max_col = engine.dims(sheet)
-    if max_row > 1:
-        return max_row + 1
-    first_row = engine.read_block(sheet, 1, 1, 1, max_col)
-    if first_row and any(value is not None and value != "" for value in first_row[0]):
-        return 2
-    return 1
+    """First row after the last *non-empty* cell in the used columns.
+
+    ``Worksheet.max_row`` (and therefore :meth:`dims`) also counts blank rows
+    that only carry formatting such as borders or fills.  Appending after
+    ``max_row`` used to leave hundreds of blank styled rows, or fail entirely
+    when the style ran to Excel's row limit.  ``last_data_row`` scans only
+    populated cells, so the new record stays directly below the visible table.
+    """
+    _, max_col = engine.dims(sheet)
+    ws = engine.worksheet(sheet)
+    last = last_data_row(ws, 0, 1, max(1, max_col))
+    start = last + 1
+    start = avoid_merged_rows(ws, start, 1, max(1, max_col))
+    if start > _MAX_ROW:
+        raise FillError("目标工作表已写满，无法再追加新行。")
+    return start
 
 
 def _copy_to_output(src: str, output: str,
@@ -520,6 +530,49 @@ def _set_docx_cell(cell, text: str) -> None:
         first.add_run(text)
 
 
+def _set_pptx_cell(cell, text: str) -> None:
+    """Write a PowerPoint table cell while preserving its text formatting.
+
+    ``cell.text = ...`` replaces the text frame body and discards run fonts and
+    paragraph alignment.  Reuse the first paragraph and its first run instead,
+    dropping only the extra runs/paragraphs that would duplicate the value.
+    """
+    frame = cell.text_frame
+    paragraphs = list(frame.paragraphs)
+    if not paragraphs:
+        frame.text = text
+        return
+    first = paragraphs[0]
+    for extra in paragraphs[1:]:
+        element = extra._p
+        parent = element.getparent()
+        if parent is not None:
+            parent.remove(element)
+    runs = list(first.runs)
+    if runs:
+        runs[0].text = text
+        for run in runs[1:]:
+            element = run._r
+            parent = element.getparent()
+            if parent is not None:
+                parent.remove(element)
+    else:
+        first.add_run().text = text
+
+
+def _cell_text(value: object) -> str:
+    """Turn an arbitrary spreadsheet value into safe document text."""
+    return "" if value is None else str(value)
+
+
+def _entry_value(entry: MappingEntry, record: dict) -> str:
+    """Resolve one cross-file mapping value, including its empty-cell default."""
+    value = record.get(entry.source, _MISSING)
+    if value is _MISSING or value is None or value == "":
+        value = entry.default
+    return apply_transform(value, entry.transform)
+
+
 def _token_spans(text: str, tokens: list[tuple[str, str]]) -> list[tuple[int, int, str]]:
     """Find non-overlapping placeholder spans, longest token first.
 
@@ -696,7 +749,7 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
     document = docx.Document(path)
     for entry in entries:
         ref = entry.target
-        value = apply_transform(record.get(entry.source, entry.default), entry.transform)
+        value = _entry_value(entry, record)
         if ref.kind == "docx_table_cell":
             if ref.table < 0 or ref.table >= len(document.tables):
                 raise FillError(f"Word 表格序号超出范围：{ref.table}")
@@ -726,7 +779,9 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
                 for c_index, head in enumerate(header):
                     if c_index >= len(cells):
                         break
-                    _set_docx_cell(cells[c_index], str(data_row.get(head, "")) if isinstance(data_row, dict) else (data_row[c_index] if c_index < len(data_row) else ""))
+                    value = (data_row.get(head, "") if isinstance(data_row, dict)
+                             else (data_row[c_index] if c_index < len(data_row) else ""))
+                    _set_docx_cell(cells[c_index], _cell_text(value))
                 report.add(FillRecord(target=ref.describe(), value="行" + str(r_offset + 1),
                                       source=entry.source, file=output))
         elif ref.kind == "docx_placeholder":
@@ -749,7 +804,7 @@ def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
     prs = Presentation(path)
     for entry in entries:
         ref = entry.target
-        value = apply_transform(record.get(entry.source, entry.default), entry.transform)
+        value = _entry_value(entry, record)
         if ref.kind == "pptx_table_cell":
             if ref.slide < 0 or ref.slide >= len(prs.slides):
                 raise FillError(f"PPT 页码超出范围：{ref.slide + 1}")
@@ -760,7 +815,7 @@ def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
             table = shape.table
             if ref.row < 0 or ref.row >= len(table.rows) or ref.col < 0 or ref.col >= len(table.columns):
                 raise FillError(f"PPT 表格单元格超出范围：{ref.row},{ref.col}")
-            table.cell(ref.row, ref.col).text = value
+            _set_pptx_cell(table.cell(ref.row, ref.col), value)
             report.add(FillRecord(target=ref.describe(), value=value,
                                   source=entry.source, file=output))
         elif ref.kind == "pptx_placeholder":
@@ -831,7 +886,7 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
                 raise_if_cancelled(should_stop)
             for entry in entries:
                 ref = entry.target
-                value = apply_transform(record.get(entry.source, entry.default), entry.transform)
+                value = _entry_value(entry, record)
                 target_sheet = ref.sheet or sheet
                 if ref.kind == "xlsx_cell":
                     coord = ref.cell or "A1"
@@ -851,10 +906,10 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
                     if not rows:
                         report.warn("没有可写入的行数据（_rows 为空）。")
                         continue
-                    start_row, _ = split_anchor(ref.cell or "A1")
+                    start_row, start_col = split_anchor(ref.cell or "A1")
                     # Keep the on-sheet order: buffered cell writes land first.
                     flush()
-                    written = eng.write_rows(target_sheet, start_row, rows)
+                    written = eng.write_block(target_sheet, start_row, start_col, rows)
                     report.add(FillRecord(target=ref.describe(), value=f"写入{written}行",
                                           source=entry.source, file=output))
                 else:
@@ -1018,6 +1073,8 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         except AppError as exc:
             # Name the failing file: a batch of twenty templates otherwise
             # reports only "Word 表格序号超出范围" with no way to tell which one.
+            raise FillError(f"{base} 填写失败：{exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - name the file for document-parser errors
             raise FillError(f"{base} 填写失败：{exc}") from exc
 
     if renamed:

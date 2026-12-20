@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
             self.side_panel = SidePanel(self)
             self.side_panel.headers_provider = self._current_target_headers
             self.side_panel.target_provider = self._current_target_info
+            self.side_panel.busy_provider = self._has_running_workers
             self.side_panel.closed.connect(self._on_side_panel_closed)
         return self.side_panel
 

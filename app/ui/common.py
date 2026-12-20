@@ -195,6 +195,15 @@ def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
             workers.remove(worker)
         if getattr(owner, "worker", None) is worker:
             owner.worker = None
+        # The closure below captures ``worker`` itself.  Keeping the
+        # worker.finished -> _cleanup connection therefore creates a reference
+        # cycle that can outlive QApplication and crash during interpreter
+        # shutdown on some PySide6 builds.  The thread is finished and all
+        # result signals have already been delivered, so break that cycle now.
+        try:
+            worker.finished.disconnect(_cleanup)
+        except (RuntimeError, TypeError):
+            pass
         # Let Qt delete the thread object through its event loop instead of
         # dropping the last Python reference (which warns about a shared
         # QObject being deleted directly).

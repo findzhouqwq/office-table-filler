@@ -95,7 +95,7 @@ Linux / CI（无显示器）下：
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-当前基线 **194 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
+当前基线 **221 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
 
 ## 3. 架构
 
@@ -310,14 +310,14 @@ git push origin main
 
 ```powershell
 # 1. 提交要发布的代码（发布包来自 HEAD）
-git add . && git commit -m "release: v1.4.10" && git push origin main
+git add . && git commit -m "release: v1.4.11" && git push origin main
 
-# 2. 用私钥生成 app-1.4.10.zip + manifest-1.4.10.json + manifest-1.4.10.sig
+# 2. 用私钥生成 app-1.4.11.zip + manifest-1.4.11.json + manifest-1.4.11.sig
 $env:TABLEFILLER_SIGNING_KEY = 'D:\keys\tablefiller-signing.xml'
-pwsh -File installer\sign-release.ps1 -Version 1.4.10
+pwsh -File installer\sign-release.ps1 -Version 1.4.11
 
 # 3. 上传为 Release 资产（安装程序优先 releases/latest/download，失败回退到 v<版本> tag）
-gh release create v1.4.10 dist\app-1.4.10.zip dist\manifest-1.4.10.json dist\manifest-1.4.10.sig --title "v1.4.10" --notes "发布说明"
+gh release create v1.4.11 dist\app-1.4.11.zip dist\manifest-1.4.11.json dist\manifest-1.4.11.sig --title "v1.4.11" --notes "发布说明"
 ```
 
 资产名带版本号，避免 CDN / 镜像缓存把旧清单混进新版本；安装程序按自身版本号取对应文件，

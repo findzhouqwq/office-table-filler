@@ -38,3 +38,9 @@ class CancelledError(AppError):
     Kept separate from :class:`FillError` so the GUI can report a cancellation
     instead of a failure (a cancelled job did not necessarily go wrong).
     """
+
+
+def raise_if_cancelled(should_stop) -> None:
+    """Let a worker stop between records, pages or files."""
+    if should_stop is not None and should_stop():
+        raise CancelledError("操作已取消。")

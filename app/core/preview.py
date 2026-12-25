@@ -7,21 +7,27 @@ validation issues, and only then lets the user start the real run.
 from __future__ import annotations
 
 import os
+from contextlib import closing
 from dataclasses import dataclass, field
 
 from . import pdf_io
-from .errors import AppError, CancelledError
-from .filler import (default_plan, entries_for_target, merge_sources,
-                     preview_image, raise_if_cancelled, row_writer_from_plan,
-                     split_anchor, text_to_records)
+from .data_io import TableData
+from .errors import AppError, CancelledError, raise_if_cancelled
+from .filler import (cell_writer_from_plan, default_plan, display_row, mapping_value,
+                     merge_sources, preview_image, resolve_mapping_sources,
+                     split_anchor, text_rows, text_to_records)
+from .models import MappingEntry
+from .spreadsheet import clean_cell_text, column_map
+from .targets import entries_for_target
 from .mapping import duplicate_headers, extract_ocr_fields
 from .ocr import OcrEngine, get_ocr_engine
-from .utils import clean_text, norm_header
+from .utils import clean_text
 from .validation import (ValidationResult, validate_cross_request,
                          validate_field_plan, validate_image_request,
                          validate_text_request)
 
 MAX_PREVIEW_ROWS = 200
+MAX_PREVIEW_CELLS = 40000
 MAX_PREVIEW_IMAGES = 5
 MAX_PREVIEW_PDF_PAGES = 3
 
@@ -54,24 +60,14 @@ class PreviewResult:
 
 def _target_info(path: str, sheet: str, header_row: int) -> tuple[list[str], dict[str, str]]:
     """Return display headers and a normalised header -> column-letter map."""
-    from openpyxl.utils import get_column_letter
-
     from .spreadsheet import open_for_reading
 
     engine = open_for_reading(path)
     try:
         target = engine.sheet_name(sheet)
-        _, max_col = engine.dims(target)
-        row = engine.read_block(target, header_row, 1, header_row, max_col)
-        display: list[str] = []
-        header_map: dict[str, str] = {}
-        for col, raw in enumerate(row[0] if row else [], start=1):
-            value = clean_text(raw)
-            display.append(value or f"列{col}")
-            if raw is not None and str(raw).strip():
-                # First occurrence wins, exactly like the write engine.
-                header_map.setdefault(norm_header(raw), get_column_letter(col))
-        return display, header_map
+        row = engine.read_header(target, header_row)
+        display = [clean_text(raw) or f"列{col}" for col, raw in enumerate(row, start=1)]
+        return display, column_map(row)
     finally:
         engine.close()
 
@@ -95,15 +91,53 @@ def _string_rows(rows: list[list[object]]) -> list[list[str]]:
     return [[clean_text(value) for value in row] for row in rows]
 
 
+def preview_row_limit(width: int) -> int:
+    """Bound work in QTableWidget, including very wide sheets."""
+    return max(1, min(MAX_PREVIEW_ROWS, MAX_PREVIEW_CELLS // max(1, width)))
+
+
+def prepare_source_preview(table: TableData, *, all_records: bool,
+                           should_stop=None) -> tuple[TableData, list[dict], int]:
+    """Prepare the small UI sample in the loader thread.
+
+    Text fill needs the source records for execution. Cross-file fill reloads
+    its sources at execution time and only needs to keep the visible sample.
+    """
+    total = len(table)
+    sample = TableData(table.headers, table.rows[:preview_row_limit(len(table.headers))],
+                       table.source, table.warnings)
+    records = (table if all_records else sample).as_records(should_stop=should_stop)
+    sample.headers = table.record_keys()
+    return sample, records, total
+
+
+def _add_cells(result: PreviewResult, cells: list[tuple[int, str]]) -> None:
+    # Validate all values, including those beyond the visible sample.
+    cells = [(col, clean_cell_text(value)) for col, value in cells]
+    result.total_rows += 1
+    width = max((col for col, _ in cells), default=1)
+    if len(result.headers) < width:
+        result.headers = _make_headers(result.headers, width)
+    if len(result.rows) < preview_row_limit(len(result.headers)):
+        result.rows.append(display_row(cells, len(result.headers)))
+
+
+def _finish_rows(result: PreviewResult) -> PreviewResult:
+    _trim(result)
+    for row in result.rows:
+        row.extend([""] * (len(result.headers) - len(row)))
+    return result
+
+
 def _trim(result: PreviewResult) -> PreviewResult:
     if not result.total_rows:
         result.total_rows = len(result.rows)
-    if len(result.rows) > MAX_PREVIEW_ROWS:
-        result.rows = result.rows[:MAX_PREVIEW_ROWS]
+    limit = preview_row_limit(len(result.headers))
+    del result.rows[limit:]
     if result.total_rows > len(result.rows):
         result.truncated = True
         result.details.append(
-            f"仅显示前 {len(result.rows)} 行，执行时会处理全部 {result.total_rows} 行。")
+            f"预览共 {result.total_rows} 行，表格仅显示前 {len(result.rows)} 行。")
     return result
 
 
@@ -125,6 +159,7 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None,
         result.issues.error(str(exc))
         return result
     _warn_duplicate_target(result, display)
+    result.headers = display
 
     if request.mode == "fields" and request.column_plan:
         result.issues.extend(validate_field_plan(request.column_plan, header_map))
@@ -139,65 +174,58 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None,
         return result
 
     selected = list(request.images[:MAX_PREVIEW_IMAGES])
-    temp_dir = ""
     try:
-        paths, temp_dir = pdf_io.expand_image_inputs(
-            selected, max_pdf_pages=MAX_PREVIEW_PDF_PAGES)
-        if not paths:
-            result.issues.warning("没有可预览的图片或 PDF 页面。")
-            return result
-        cursor = 1
+        anchor_row, anchor_col = split_anchor((request.anchor or "A1").strip())
         if request.mode == "fields":
-            build_row = row_writer_from_plan(request.column_plan, header_map, len(header_map))
-        else:
-            _, anchor_col = split_anchor((request.anchor or "A1").strip())
-            offset = anchor_col - 1
-        for path in paths:
-            raise_if_cancelled(should_stop)
-            name = os.path.basename(path)
-            if request.mode == "fields":
-                ocr_result = engine.recognize(path)
-                fields = extract_ocr_fields(ocr_result.text, request.extraction_rules)
-                if not any(clean_text(value) for value in fields.values()):
-                    result.issues.warning(
-                        f"{name}：未识别到可填写的字段内容，已跳过。")
-                    continue
-                row = build_row(fields)
-                result.rows.append([clean_text(v) for v in row])
-                result.details.append(f"第{cursor}行 ← {name}")
-            else:
-                data = preview_image(path, ocr_engine=engine, engine_pref=engine_pref)
-                matrix = data.get("matrix") or []
-                if not matrix:
-                    result.issues.warning(f"{name}：未识别到表格内容。")
-                    continue
-                for row in matrix:
-                    trimmed = [clean_text(v) for v in row]
-                    if not any(trimmed):
+            build_cells = cell_writer_from_plan(request.column_plan, header_map)
+        inputs = pdf_io.iter_image_inputs(selected, MAX_PREVIEW_PDF_PAGES, should_stop)
+        with closing(inputs) as pages:
+            for path, _, name in pages:
+                raise_if_cancelled(should_stop)
+                if request.mode == "fields":
+                    ocr_result = engine.recognize(path)
+                    raise_if_cancelled(should_stop)
+                    fields = extract_ocr_fields(ocr_result.text, request.extraction_rules)
+                    cells = build_cells(fields)
+                    if not any(value.strip() for _, value in cells):
+                        result.issues.warning(f"{name}：未识别到可填写的字段内容，已跳过。")
                         continue
-                    values = [""] * offset + trimmed if offset else trimmed
-                    result.rows.append([clean_text(v) for v in values])
-                result.details.append(f"{name}：识别 {len(matrix)} 行")
-            cursor += 1
+                    _add_cells(result, cells)
+                    result.details.append(f"第{result.total_rows}条 ← {name}")
+                else:
+                    data = preview_image(path, ocr_engine=engine, should_stop=should_stop)
+                    before = result.total_rows
+                    for row in data["matrix"]:
+                        trimmed = [clean_text(clean_cell_text(v)) for v in row]
+                        if not any(trimmed):
+                            continue
+                        width = anchor_col - 1 + len(trimmed)
+                        if width > 16384:
+                            result.issues.error(f"{name}：写入内容超出 Excel 列上限。")
+                            return _finish_rows(result)
+                        result.total_rows += 1
+                        if len(result.headers) < width:
+                            result.headers = _make_headers(result.headers, width)
+                        if len(result.rows) < preview_row_limit(len(result.headers)):
+                            result.rows.append([""] * (anchor_col - 1) + trimmed)
+                    if result.total_rows == before:
+                        result.issues.warning(f"{name}：未识别到表格内容。")
+                    else:
+                        result.details.append(f"{name}：识别 {result.total_rows - before} 行")
+        if anchor_row + result.total_rows - 1 > 1048576:
+            result.issues.error("写入内容超出 Excel 行上限。")
     except CancelledError:
         raise
     except AppError as exc:
         result.issues.error(str(exc))
-    finally:
-        pdf_io.cleanup_temp_dir(temp_dir)
 
-    width = max((len(row) for row in result.rows), default=0)
-    width = max(width, len(display), 1)
-    result.headers = _make_headers(display, width)
-    result.rows = [row + [""] * (width - len(row)) for row in result.rows]
     result.summary = (
-        f"共 {len(request.images)} 个输入；预览前 {len(selected)} 个"
-        f"（PDF 最多 {MAX_PREVIEW_PDF_PAGES} 页），预计写入 {len(result.rows)} 行。")
-    if len(request.images) > MAX_PREVIEW_IMAGES:
-        result.details.append(
-            f"为加快预览，只识别了前 {MAX_PREVIEW_IMAGES} 个输入；执行时会处理全部。")
+        f"共 {len(request.images)} 个输入，预览前 {len(selected)} 个"
+        f"（每份 PDF 最多 {MAX_PREVIEW_PDF_PAGES} 页），样本可写入 {result.total_rows} 行。")
+    if len(request.images) > MAX_PREVIEW_IMAGES or any(pdf_io.is_pdf(p) for p in selected):
+        result.details.append("执行时会处理所有输入和全部 PDF 页面。")
     result.output_path = request.output_path or request.target_path
-    return _trim(result)
+    return _finish_rows(result)
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +235,9 @@ def build_image_preview(request, ocr_engine: OcrEngine | None = None,
 def build_text_preview(request, should_stop=None) -> PreviewResult:
     result = PreviewResult(title="文字填表 · 预览")
     try:
-        records = text_to_records(request)
+        records = text_to_records(request, should_stop)
+    except CancelledError:
+        raise
     except AppError as exc:
         result.issues.error(str(exc))
         return result
@@ -219,41 +249,62 @@ def build_text_preview(request, should_stop=None) -> PreviewResult:
         result.issues.error(str(exc))
         return result
     _warn_duplicate_target(result, display)
+    result.headers = display
 
-    result.issues.extend(validate_text_request(request, records, header_map))
+    result.issues.extend(validate_text_request(request, records, header_map, should_stop))
     if not result.ok:
         return result
     plan = request.column_plan or default_plan(records, header_map)
-    width = max(len(header_map), len(plan), 1)
-    total = 0
-    # Resolve the plan once instead of once per row.
-    build_row = row_writer_from_plan(plan, header_map, width)
-    for record in records:
-        if total % 200 == 0:
-            raise_if_cancelled(should_stop)
-        try:
-            row = build_row(record)
-        except AppError as exc:
-            result.issues.error(str(exc))
-            break
-        total += 1
-        # Keep validating every row, but only retain what the preview shows:
-        # a 50k-row CSV must not build 50k preview rows in memory.
-        if len(result.rows) < MAX_PREVIEW_ROWS:
-            result.rows.append([clean_text(v) for v in row])
-    result.total_rows = total
-    width = max(len(display), max((len(row) for row in result.rows), default=width))
-    result.headers = _make_headers(display, width)
-    result.rows = [row + [""] * (width - len(row)) for row in result.rows]
-    result.summary = f"源数据 {len(records)} 行，目标 {len(plan)} 列，将追加/写入到 "
-    result.summary += os.path.basename(request.target_path or "（未选择）")
+    try:
+        for index, cells in text_rows(records, plan, header_map, should_stop):
+            try:
+                _add_cells(result, cells)
+            except AppError as exc:
+                result.issues.error(str(exc), f"第{index}行")
+                return _finish_rows(result)
+    except CancelledError:
+        raise
+    except AppError as exc:
+        result.issues.error(str(exc))
+        return _finish_rows(result)
+    skipped = len(records) - result.total_rows
+    first_row = 1 if request.clear_sheet else request.header_row + 1
+    if not request.append and first_row + result.total_rows - 1 > 1048576:
+        result.issues.error("写入内容超出 Excel 行上限。")
+    if skipped:
+        result.issues.warning(f"有 {skipped} 行映射后内容为空，执行时会跳过。")
+    result.summary = (f"源数据 {len(records)} 行，将写入 {result.total_rows} 行到 "
+                      f"{os.path.basename(request.target_path)}。")
     result.output_path = request.output_path or request.target_path
-    return _trim(result)
+    return _finish_rows(result)
 
 
 # ---------------------------------------------------------------------------
 # Feature 3: cross-file
 # ---------------------------------------------------------------------------
+
+def _check_excel_values(entries: list[MappingEntry], records: list[dict],
+                        issues: ValidationResult, should_stop) -> None:
+    """Check the values Excel will receive, including rows outside the preview."""
+    if not entries or not records:
+        return
+    whole_table = any(entry.target.kind == "xlsx_rows" for entry in entries)
+    cells = [entry for entry in entries if entry.target.kind == "xlsx_cell"]
+    cells = resolve_mapping_sources(cells, records[0])
+    for index, record in enumerate(records, start=1):
+        if (index - 1) % 200 == 0:
+            raise_if_cancelled(should_stop)
+        try:
+            if whole_table:
+                for name, value in record.items():
+                    clean_cell_text(value)
+            for entry in cells:
+                name = entry.source
+                clean_cell_text(mapping_value(entry, record))
+        except AppError as exc:
+            issues.error(str(exc), f"第{index}行 · {name}")
+            return
+
 
 def build_cross_preview(request, should_stop=None) -> PreviewResult:
     result = PreviewResult(title="跨文件填表 · 预览")
@@ -267,18 +318,19 @@ def build_cross_preview(request, should_stop=None) -> PreviewResult:
         result.issues.error(str(exc))
         return result
 
-    records = sources.as_records()
+    records = sources.as_records(should_stop=should_stop)
     for message in sources.warnings:
         result.issues.warning(message)
-    result.issues.extend(validate_cross_request(request, sources.headers, records))
-    result.headers = list(sources.headers)
-    # Only materialise the rows the dialog can show.
-    result.rows = _string_rows(
-        [list(row) for row in sources.rows[:MAX_PREVIEW_ROWS]])
+    result.headers = sources.record_keys()
+    result.issues.extend(validate_cross_request(request, result.headers, records, should_stop))
+    limit = preview_row_limit(len(result.headers))
+    result.rows = _string_rows(sources.rows[:limit])
     result.total_rows = len(records)
 
     details: list[str] = []
+    excel_entries = {}
     for target in request.target_paths:
+        raise_if_cancelled(should_stop)
         entries = entries_for_target(request.mappings, target)
         if not entries:
             continue
@@ -288,10 +340,18 @@ def build_cross_preview(request, should_stop=None) -> PreviewResult:
             details.append(
                 f"{os.path.basename(target)}：{len(entries)} 条映射，生成 {copies} 份。")
         else:
+            # A shared mapping needs checking only once across all templates.
+            for entry in entries:
+                key = (entry.target.kind, entry.source, entry.transform, entry.default)
+                excel_entries[key] = entry
             details.append(
                 f"{os.path.basename(target)}：{len(entries)} 条映射 × {len(records)} 行。")
+    if result.ok:
+        _check_excel_values(list(excel_entries.values()), records, result.issues, should_stop)
     result.details = details
     result.summary = (f"源 {len(records)} 行 / {len(sources.headers)} 列，"
                       f"目标 {len(request.target_paths)} 个文件。")
     result.output_path = request.output_dir
+    if not result.output_path and request.target_paths:
+        result.output_path = os.path.dirname(os.path.abspath(request.target_paths[0]))
     return _trim(result)

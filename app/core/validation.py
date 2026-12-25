@@ -11,9 +11,10 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from .errors import MappingError
+from .errors import MappingError, raise_if_cancelled
 from .mapping import resolve_column
-from .models import KIND_EXTENSIONS, FieldMapping, MappingEntry
+from .models import FieldMapping, MappingEntry
+from .targets import entries_for_target
 from .utils import norm_header
 
 _CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d{1,7})$")
@@ -170,42 +171,42 @@ def validate_field_plan(plan: list[FieldMapping],
 
 
 def validate_records(records: list[dict], plan: list[FieldMapping] | None = None,
-                     required_fields: list[str] | None = None) -> ValidationResult:
-    """Validate source records: emptiness, required fields and duplicates."""
+                     required_fields: list[str] | None = None, should_stop=None) -> ValidationResult:
+    """Validate the full input but keep the issue list usable on large batches."""
     result = ValidationResult()
     if not records:
         result.error("没有可填写的数据行。")
         return result
     required = [f for f in (required_fields or []) if f]
-    if not required and plan:
-        required = []
-    empty_rows = 0
+    empty_rows = duplicates = missing = 0
     signatures: dict[tuple, int] = {}
+    limit = 50
     for index, record in enumerate(records, start=1):
-        values = [record.get(key, "") for key in record.keys()]
+        if (index - 1) % 500 == 0:
+            raise_if_cancelled(should_stop)
         for name in required:
-            if str(record.get(name, "") or "").strip() == "":
-                result.error(f"必填字段 “{name}” 为空。", f"第{index}行")
-        if all(str(v).strip() == "" for v in values):
+            value = record.get(name)
+            if value is None or not str(value).strip():
+                missing += 1
+                if missing <= limit:
+                    result.error(f"必填字段 “{name}” 为空。", f"第{index}行")
+        keys = tuple(sorted(record))
+        values = tuple("" if record[k] is None else str(record[k]) for k in keys)
+        if not any(value.strip() for value in values):
             empty_rows += 1
             continue
-        signature = tuple(str(record.get(k, "")) for k in sorted(record))
-        if signature in signatures:
-            result.warning(
-                f"第{index}行与第{signatures[signature]}行内容完全相同。",
-                f"第{index}行")
-        else:
-            signatures[signature] = index
+        first = signatures.setdefault((keys, values), index)
+        if first != index:
+            duplicates += 1
+            if duplicates <= limit:
+                result.warning(f"第{index}行与第{first}行内容完全相同。", f"第{index}行")
+    if missing > limit:
+        result.error(f"共 {missing} 处必填字段为空，仅列出前 {limit} 处。")
+    if duplicates > limit:
+        result.warning(f"共 {duplicates} 行重复，仅列出前 {limit} 行。")
     if empty_rows:
-        result.warning(f"有 {empty_rows} 行内容为空，执行时会跳过。")
+        result.warning(f"有 {empty_rows} 行内容为空。")
     return result
-
-
-def _kind_matches_target(kind: str, target: str) -> bool:
-    extensions = KIND_EXTENSIONS.get(kind)
-    if not extensions:
-        return False
-    return target.lower().endswith(extensions)
 
 
 def validate_mapping_entry(entry: MappingEntry, source_headers: list[str]) -> ValidationResult:
@@ -246,9 +247,16 @@ def validate_cross_mappings(mappings: list[MappingEntry], source_headers: list[s
         result.error("请至少添加一条字段映射。")
         return result
     for target in targets:
-        compatible = [m for m in mappings if _kind_matches_target(m.target.kind, target)]
-        if not compatible:
+        entries = entries_for_target(mappings, target)
+        if not entries:
             result.warning(f"{os.path.basename(target)} 没有适用的映射，执行时会跳过。")
+        placeholders = set()
+        for entry in entries:
+            if entry.target.kind.endswith("_placeholder"):
+                key = entry.target.placeholder.strip()
+                if key in placeholders:
+                    result.error(f"占位符重复：{key}", os.path.basename(target))
+                placeholders.add(key)
     for entry in mappings:
         result.extend(validate_mapping_entry(entry, source_headers))
     return result
@@ -272,26 +280,29 @@ def validate_image_request(request) -> ValidationResult:
         result.error("表头行必须从 1 开始。")
     if request.mode == "fields" and not request.column_plan and not request.extraction_rules:
         result.warning("未配置提取规则和列映射，将按识别到的字段顺序写入。")
-    if request.output_path:
+    if request.output_path or request.target_path:
         result.extend(validate_output(request.output_path, request.target_path))
     return result
 
 
 def validate_text_request(request, records: list[dict],
-                          header_map: dict[str, str] | None = None) -> ValidationResult:
+                          header_map: dict[str, str] | None = None,
+                          should_stop=None) -> ValidationResult:
     result = ValidationResult()
     result.extend(validate_target_file(request.target_path))
+    if not 1 <= request.header_row <= _MAX_ROW:
+        result.error("表头行超出 Excel 范围。")
     required = [r.field for r in request.extraction_rules if r.required]
-    result.extend(validate_records(records, required_fields=required))
+    result.extend(validate_records(records, required_fields=required, should_stop=should_stop))
     if request.column_plan:
         result.extend(validate_field_plan(request.column_plan, header_map or {}))
-    if request.output_path:
+    if request.output_path or request.target_path:
         result.extend(validate_output(request.output_path, request.target_path))
     return result
 
 
 def validate_cross_request(request, source_headers: list[str],
-                           records: list[dict]) -> ValidationResult:
+                           records: list[dict], should_stop=None) -> ValidationResult:
     result = ValidationResult()
     if not request.source_paths:
         result.error("请选择至少一个源文件。")
@@ -305,17 +316,29 @@ def validate_cross_request(request, source_headers: list[str],
         for path in request.target_paths:
             if not os.path.isfile(path):
                 result.error(f"目标文件不存在：{path}")
-    result.extend(validate_records(records))
+    result.extend(validate_records(records, should_stop=should_stop))
     result.extend(validate_cross_mappings(request.mappings, source_headers, request.target_paths))
-    if request.output_dir:
+    for entry in request.mappings:
+        ref = entry.target
+        if ref.kind not in ("xlsx_cell", "xlsx_rows") or not validate_cell(ref.cell):
+            continue
+        if not any(entries_for_target([entry], path) for path in request.target_paths):
+            continue
+        match = _CELL_RE.fullmatch(ref.cell.strip())
+        step = max(1, ref.row) if ref.kind == "xlsx_cell" else 1
+        if int(match.group(2)) + step * (len(records) - 1) > _MAX_ROW:
+            result.error(f"从 {ref.cell} 开始写入将超出 Excel 行上限。", entry.source)
+        if ref.kind == "xlsx_rows" and _col_index(match.group(1)) + len(source_headers) - 1 > _MAX_COL:
+            result.error(f"从 {ref.cell} 开始写入将超出 Excel 列上限。", entry.source)
+    output_dir = request.output_dir
+    if not output_dir and request.target_paths:
+        output_dir = os.path.dirname(os.path.abspath(request.target_paths[0]))
+    if output_dir:
         try:
-            os.makedirs(request.output_dir, exist_ok=True)
+            os.makedirs(output_dir, exist_ok=True)
         except OSError as exc:
             result.error(f"无法创建输出目录：{exc}")
         else:
-            if not writable_directory(request.output_dir):
-                result.error(
-                    f"输出目录不可写：{request.output_dir}\n"
-                    "该目录可能被“受控文件夹访问”或安全软件保护，"
-                    "请换到文档目录或关闭保护后重试。")
+            if not writable_directory(output_dir):
+                result.error(f"输出目录不可写：{output_dir}，请选择可写目录。")
     return result

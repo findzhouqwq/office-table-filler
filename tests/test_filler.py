@@ -6,12 +6,13 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 
+from app.core.errors import CancelledError, DataError, FillError
 from app.core.filler import (ImageFillRequest, TextFillRequest,
                              CrossFillRequest, fill_from_images, fill_from_text,
                              fill_cross_files)
 from app.core.models import ExtractionRule, FieldMapping, MappingEntry, TargetRef
 from app.core.ocr import ManualOcrEngine
-from app.core.preview import build_image_preview, build_text_preview
+from app.core.preview import build_cross_preview, build_image_preview, build_text_preview
 
 
 class FillerTests(unittest.TestCase):
@@ -306,6 +307,12 @@ class FillerTests(unittest.TestCase):
             self.assertEqual(build(record),
                              row_values_from_plan(plan, record, header_map, 3))
 
+    def test_rectangular_row_keeps_width_for_missing_fields(self):
+        from app.core.filler import row_values_from_plan
+
+        plan = [FieldMapping(target="AZ", source="missing")]
+        self.assertEqual(row_values_from_plan(plan, {}, {}, 1), [""] * 52)
+
     def test_row_writer_without_plan_lays_fields_out_in_order(self):
         from app.core.filler import row_writer_from_plan
 
@@ -382,6 +389,227 @@ class DataSafetyTests(unittest.TestCase):
         wb.close()
         return path
 
+    def test_sparse_mapping_preserves_unmapped_formulas_and_existing_cells(self):
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"),
+                            rows=[["姓名", "计算", "备注"], ["原值", "=1+2", "保留"]])
+        request = TextFillRequest(
+            target_path=target, append=False,
+            records=[{"编号": ""}, {"编号": "=456"}, {"编号": 0}],
+            column_plan=[FieldMapping(target="AZ", source="编号")])
+        preview = build_text_preview(request)
+        self.assertTrue(preview.ok, preview.issues.to_text())
+        self.assertEqual(preview.total_rows, 2)
+        self.assertEqual([row[51] for row in preview.rows], ["=456", "0"])
+        report = fill_from_text(request)
+        self.assertEqual(report.written, 2)
+        self.assertEqual(report.records[0].target, "员工表!AZ2")
+        wb = load_workbook(target)
+        try:
+            ws = wb.active
+            self.assertEqual(ws["A2"].value, "原值")
+            self.assertEqual(ws["B2"].value, "=1+2")
+            self.assertEqual(ws["C2"].value, "保留")
+            self.assertEqual(ws["AZ2"].value, "=456")
+            self.assertEqual(ws["AZ2"].data_type, "s")
+            self.assertEqual(ws["AZ3"].value, "0")
+        finally:
+            wb.close()
+
+    def test_auto_plan_leaves_absent_source_fields_untouched(self):
+        target = self._xlsx(os.path.join(self.tmp, "auto.xlsx"),
+                            rows=[["姓名", "计算"], ["旧值", "=1+2"]])
+        request = TextFillRequest(target_path=target, append=False, records=[{"姓名": "新值"}])
+        fill_from_text(request)
+        wb = load_workbook(target)
+        self.assertEqual(wb.active["A2"].value, "新值")
+        self.assertEqual(wb.active["B2"].value, "=1+2")
+        wb.close()
+
+    def test_clear_sheet_empty_result_does_not_publish_a_blank_workbook(self):
+        target = self._xlsx(os.path.join(self.tmp, "clear.xlsx"))
+        request = TextFillRequest(records=[{"未映射": "值"}], target_path=target,
+                                  clear_sheet=True)
+        self.assertFalse(build_text_preview(request).ok)
+        with self.assertRaises(DataError):
+            fill_from_text(request)
+        report = fill_from_images(ImageFillRequest(
+            images=["scan.png"], target_path=target, clear_sheet=True, mode="fields",
+        ), ocr_engine=ManualOcrEngine([], text=""))
+        self.assertEqual(report.written, 0)
+        self.assertFalse(report.output_path)
+        self.assertEqual(os.listdir(self.tmp), ["clear.xlsx"])
+        wb = load_workbook(target)
+        self.assertEqual(wb.active["A1"].value, "姓名")
+        wb.close()
+
+    def test_clear_sheet_removes_old_merges_and_sparse_formatting(self):
+        target = os.path.join(self.tmp, "merged.xlsx")
+        wb = Workbook()
+        wb.active.merge_cells("A1:C1")
+        wb.active["A1"] = "旧标题"
+        wb.active["XFD1048576"].number_format = "0.00"
+        wb.save(target)
+        wb.close()
+        fill_from_text(TextFillRequest(
+            records=[{"姓名": "张三"}], target_path=target, clear_sheet=True,
+            column_plan=[FieldMapping(target="C", source="姓名")]))
+        wb = load_workbook(target)
+        self.assertEqual(wb.active["C1"].value, "张三")
+        self.assertEqual(wb.active.max_row, 1)
+        self.assertEqual(wb.active.max_column, 3)
+        self.assertFalse(wb.active.merged_cells.ranges)
+        wb.close()
+
+    def test_text_preview_validates_values_beyond_the_sample(self):
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"))
+        rows = [{"姓名": str(i)} for i in range(250)]
+        request = TextFillRequest(target_path=target, records=rows)
+        preview = build_text_preview(request)
+        self.assertEqual(len(preview.rows), 200)
+        self.assertEqual(preview.total_rows, 250)
+        self.assertTrue(preview.truncated)
+        rows[-1]["姓名"] = "字" * 32768
+        preview = build_text_preview(request)
+        self.assertFalse(preview.ok)
+        self.assertIn("第250行", preview.issues.to_text())
+        self.assertEqual(preview.headers, ["姓名", "工号"])
+        self.assertTrue(preview.truncated)
+        with self.assertRaises(FillError):
+            fill_from_text(request)
+        self.assertEqual(os.listdir(self.tmp), ["target.xlsx"])
+
+    def test_conflicting_column_mappings_block_preview_and_execution(self):
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"))
+        request = TextFillRequest(
+            target_path=target, records=[{"姓名": "张三", "工号": "001"}],
+            column_plan=[FieldMapping(target="姓名", source="姓名"),
+                         FieldMapping(target="A", source="工号")])
+        self.assertFalse(build_text_preview(request).ok)
+        with self.assertRaisesRegex(FillError, "同时使用"):
+            fill_from_text(request)
+
+    def test_image_field_mode_preserves_gaps_and_uses_defaults(self):
+        target = self._xlsx(os.path.join(self.tmp, "image.xlsx"),
+                            rows=[["姓名", "=1+2", "部门"]])
+        image = self._csv("scan.png")
+        engine = ManualOcrEngine([], text="姓名：张三")
+        request = ImageFillRequest(
+            images=[image], target_path=target, mode="fields", append=False,
+            column_plan=[FieldMapping(target="A", source="姓名"),
+                         FieldMapping(target="C", source="部门", default="财务")])
+        preview = build_image_preview(request, engine)
+        self.assertEqual(preview.rows, [["张三", "", "财务"]])
+        fill_from_images(request, engine)
+        wb = load_workbook(target)
+        self.assertEqual(wb.active["B1"].value, "=1+2")
+        self.assertEqual(wb.active["C1"].value, "财务")
+        wb.close()
+
+    def test_cancel_after_processing_started_never_saves_text(self):
+        target = self._xlsx(os.path.join(self.tmp, "cancel.xlsx"))
+        updates = []
+        request = TextFillRequest(target_path=target, records=[{"姓名": "张三"}] * 600)
+        with self.assertRaises(CancelledError):
+            fill_from_text(request, progress=updates.append, should_stop=lambda: bool(updates))
+        self.assertTrue(updates)
+        self.assertEqual(os.listdir(self.tmp), ["cancel.xlsx"])
+        wb = load_workbook(target)
+        self.assertEqual(wb.active.max_row, 1)
+        wb.close()
+
+    def test_failed_cross_fill_preserves_existing_output_and_creates_no_copy(self):
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"))
+        output = self._xlsx(os.path.join(self.tmp, "out", "target.xlsx"), rows=[["保留"]])
+        request = CrossFillRequest(
+            source_paths=[self._csv()], target_paths=[target], overwrite=True,
+            output_dir=os.path.dirname(output),
+            mappings=[MappingEntry("姓名", TargetRef("xlsx_cell", cell="A1048576"))])
+        preview = build_cross_preview(request)
+        self.assertFalse(preview.ok)
+        self.assertIn("行上限", preview.issues.to_text())
+        with self.assertRaises(FillError):
+            fill_cross_files(request)
+        wb = load_workbook(output)
+        self.assertEqual(wb.active["A1"].value, "保留")
+        wb.close()
+        self.assertEqual(os.listdir(request.output_dir), ["target.xlsx"])
+        os.remove(output)
+        with self.assertRaises(FillError):
+            fill_cross_files(request)
+        self.assertEqual(os.listdir(request.output_dir), [])
+
+    def test_cross_preview_checks_only_values_destined_for_excel(self):
+        source = self._csv(text="员工 ID,备注\n" + "007,正常\n" * 200 + "008," + "字" * 32768)
+        target = self._xlsx(os.path.join(self.tmp, "target.xlsx"))
+        request = CrossFillRequest(
+            source_paths=[source], target_paths=[target],
+            mappings=[MappingEntry("员工id", TargetRef("xlsx_cell", cell="B2"))])
+        self.assertTrue(build_cross_preview(request).ok)
+        for kind in ("xlsx_cell", "xlsx_rows"):
+            request.mappings = [MappingEntry("备注", TargetRef(kind, cell="B2"))]
+            preview = build_cross_preview(request)
+            self.assertFalse(preview.ok)
+            self.assertIn("第201行 · 备注", preview.issues.to_text())
+            with self.assertRaisesRegex(FillError, "32767"):
+                fill_cross_files(request)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["source.csv", "target.xlsx"])
+
+    def test_cross_fill_resolves_absolute_paths_duplicate_names_and_step(self):
+        first = self._xlsx(os.path.join(self.tmp, "first", "target.xlsx"))
+        second = self._xlsx(os.path.join(self.tmp, "second", "target.xlsx"))
+        source = self._csv(text="姓名,姓名,员工 ID\n张三,甲,001\n李四,乙,002\n")
+        request = CrossFillRequest(
+            source_paths=[source], target_paths=[first, second],
+            output_dir=os.path.join(self.tmp, "out"),
+            mappings=[MappingEntry("姓名_2", TargetRef("xlsx_cell", file=second, cell="C2")),
+                      MappingEntry("员工id", TargetRef("xlsx_cell", file="target.xlsx",
+                                                      cell="$D$2", row=2))])
+        preview = build_cross_preview(request)
+        self.assertTrue(preview.ok, preview.issues.to_text())
+        self.assertEqual(preview.headers[:2], ["姓名", "姓名_2"])
+        self.assertIn("1 条映射", preview.details[0])
+        report = fill_cross_files(request)
+        self.assertEqual(report.written, 6)
+        for name, expected in (("target.xlsx", None), ("target-2.xlsx", "甲")):
+            wb = load_workbook(os.path.join(request.output_dir, name))
+            self.assertEqual(wb.active["C2"].value, expected)
+            self.assertEqual(wb.active["D4"].value, "002")
+            wb.close()
+
+    def test_word_and_slide_tokens_are_replaced_once_across_runs(self):
+        import docx
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        word_path = os.path.join(self.tmp, "letter.docx")
+        slide_path = os.path.join(self.tmp, "slide.pptx")
+        doc = docx.Document()
+        paragraph = doc.add_paragraph()
+        paragraph.add_run("称呼：{{ 姓").bold = True
+        paragraph.add_run("名 }}，{部门}。")
+        doc.save(word_path)
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        frame = slide.shapes.add_textbox(0, 0, Inches(4), Inches(1)).text_frame
+        first = frame.paragraphs[0].add_run()
+        first.text = "称呼：{{ 姓"
+        first.font.bold = True
+        frame.paragraphs[0].add_run().text = "名 }}，{部门}。"
+        prs.save(slide_path)
+        request = CrossFillRequest(
+            source_paths=[self._csv(text="姓名,部门\n{{部门}},财务\n")],
+            target_paths=[word_path, slide_path], output_dir=os.path.join(self.tmp, "out"),
+            mappings=[MappingEntry(name, TargetRef(kind, placeholder=name))
+                      for kind in ("docx_placeholder", "pptx_placeholder")
+                      for name in ("姓名", "部门", "缺失")])
+        report = fill_cross_files(request)
+        self.assertEqual(report.failed, 2)
+        word = docx.Document(os.path.join(request.output_dir, "letter.docx"))
+        slides = Presentation(os.path.join(request.output_dir, "slide.pptx"))
+        for paragraph in (word.paragraphs[0], slides.slides[0].shapes[0].text_frame.paragraphs[0]):
+            self.assertEqual(paragraph.text, "称呼：{{部门}}，财务。")
+            self.assertTrue(paragraph.runs[0].font.bold)
+
     def test_overwrite_text_fill_keeps_the_header_row(self):
         target = self._xlsx(os.path.join(self.tmp, "target.xlsx"),
                             rows=[["姓名", "工号"], ["旧人", "E000"]])
@@ -457,6 +685,28 @@ class DataSafetyTests(unittest.TestCase):
             markers.append(wb.active["B2"].value)
             wb.close()
         self.assertEqual(sorted(markers), ["A", "B"])
+
+    def test_overwrite_protects_other_templates_and_sources_in_output_dir(self):
+        first = self._xlsx(os.path.join(self.tmp, "a", "员工.xlsx"), rows=[["模板 A"]])
+        second = self._xlsx(os.path.join(self.tmp, "b", "员工.xlsx"), rows=[["模板 B"]])
+        source = self._xlsx(os.path.join(self.tmp, "b", "员工-2.xlsx"),
+                            rows=[["姓名"], ["张三"]])
+        output = os.path.dirname(second)
+        report = fill_cross_files(CrossFillRequest(
+            source_paths=[source], target_paths=[first, second], output_dir=output,
+            overwrite=True, mappings=[MappingEntry("姓名", TargetRef("xlsx_cell", cell="B2"))]))
+        self.assertEqual(report.written, 2)
+        for name, header, value in (("员工.xlsx", "模板 B", "张三"),
+                                    ("员工-2.xlsx", "姓名", None),
+                                    ("员工-3.xlsx", "模板 A", "张三")):
+            wb = load_workbook(os.path.join(output, name))
+            try:
+                self.assertEqual(wb.active["A1"].value, header)
+                self.assertEqual(wb.active["B2"].value, value)
+            finally:
+                wb.close()
+        backups = [name for name in os.listdir(output) if ".bak-" in name]
+        self.assertEqual(len(backups), 1)
 
     def test_text_fill_warns_about_duplicate_target_headers(self):
         target = self._xlsx(os.path.join(self.tmp, "dup.xlsx"),

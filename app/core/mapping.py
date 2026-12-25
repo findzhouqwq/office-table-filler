@@ -116,8 +116,14 @@ def duplicate_headers(headers: list[str]) -> list[str]:
 
 def auto_map_headers(source_headers: list[str], target_headers: list[str]) -> list[tuple[int, int]]:
     """Return ``(source_index, target_index)`` pairs with matching headers."""
-    source_norm = {norm_header(h): i for i, h in enumerate(source_headers) if h}
-    target_norm = {norm_header(h): i for i, h in enumerate(target_headers) if h}
+    source_norm: dict[str, int] = {}
+    target_norm: dict[str, int] = {}
+    for i, header in enumerate(source_headers):
+        if header:
+            source_norm.setdefault(norm_header(header), i)
+    for i, header in enumerate(target_headers):
+        if header:
+            target_norm.setdefault(norm_header(header), i)
     pairs: list[tuple[int, int]] = []
     for key, src_idx in source_norm.items():
         if key in target_norm:
@@ -137,9 +143,18 @@ def resolve_column(spec: str, header_map: dict[str, str]) -> str:
         return header_map[key]
     # try suffix matching (header may contain extra words)
     for header, letter in header_map.items():
-        if key and (key in header or header in key):
+        if key and header and (key in header or header in key):
             return letter
     raise MappingError(f"找不到列 “{spec}” 对应的表头。")
+
+
+def target_for_header(header: str, column: int) -> str:
+    """Disambiguate short names such as ID from Excel column letters."""
+    if re.fullmatch(r"[A-Za-z]{1,3}", header):
+        from openpyxl.utils import get_column_letter
+
+        return get_column_letter(column)
+    return header
 
 
 def expression_value(fields: dict, expr: str, default: str = "") -> str:

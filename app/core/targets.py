@@ -13,10 +13,34 @@ Examples of the ``位置参数`` text shown in the GUI:
 
 from __future__ import annotations
 
+import os
 import re
 
 from .errors import MappingError
-from .models import TargetRef
+from .models import KIND_EXTENSIONS, MappingEntry, TargetRef
+
+
+def entries_for_target(entries: list[MappingEntry], target: str) -> list[MappingEntry]:
+    """Share file selection between validation, preview and execution.
+
+    A bare filename applies to every template of that name. A path with a
+    directory identifies just that template, even in a batch of namesakes.
+    """
+    path = os.path.normcase(os.path.abspath(target))
+    base = os.path.basename(path)
+    matched = []
+    for entry in entries:
+        ref = entry.target
+        if not target.lower().endswith(KIND_EXTENSIONS.get(ref.kind, ())):
+            continue
+        if ref.file:
+            if os.path.dirname(ref.file):
+                if os.path.normcase(os.path.abspath(ref.file)) != path:
+                    continue
+            elif os.path.normcase(ref.file) != base:
+                continue
+        matched.append(entry)
+    return matched
 
 
 def _split_cell(spec: str) -> tuple[str, str]:

@@ -162,6 +162,28 @@ class SpreadsheetTests(unittest.TestCase):
             eng.write_value("Sheet", "ZZZ1", "x")
         eng.close()
 
+    def test_merged_cell_and_out_of_bounds_coordinates_are_user_errors(self):
+        from openpyxl import Workbook
+        from app.core.errors import FillError
+
+        wb = Workbook()
+        wb.active.merge_cells("A1:B1")
+        wb.save(self.path)
+        wb.close()
+        engine = OpenpyxlEngine()
+        engine.open(self.path)
+        try:
+            for cell in ("A0", "XFE1", "A1048577"):
+                self.assertFalse(engine.cell_exists("", cell))
+                with self.assertRaises(FillError):
+                    engine.write_value("", cell, "值")
+            with self.assertRaisesRegex(FillError, "左上角"):
+                engine.write_cells("", [(1, 2, "值")])
+            engine.write_cells("", [(1, 1, "值")])
+            self.assertEqual(engine.cell_value("", "A1"), "值")
+        finally:
+            engine.close()
+
     def test_write_cells_batches_by_position(self):
         from openpyxl import Workbook, load_workbook
         wb = Workbook()

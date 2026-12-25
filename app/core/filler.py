@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-from dataclasses import dataclass, field
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 
 from .errors import (AppError, CancelledError, DataError, FillError,
-                     MappingError)
-from .models import (KIND_EXTENSIONS, ExtractionRule, FillReport,
+                     MappingError, raise_if_cancelled)
+from .models import (ExtractionRule, FillReport,
                      FillRecord, FieldMapping, MappingEntry)
 from .ocr import OcrEngine, get_ocr_engine
-from .spreadsheet import OpenpyxlEngine, get_spreadsheet_engine
+from .spreadsheet import OpenpyxlEngine, column_map, get_spreadsheet_engine
 from .table_detect import build_grid_from_ocr, cluster_words_to_grid
 from .utils import apply_transform, clean_text, norm_header
 from .mapping import (duplicate_headers, extract_fields, extract_ocr_fields,
@@ -26,6 +26,7 @@ from .field_detect import avoid_merged_rows, last_data_row
 from .data_io import TableData, load_table
 from . import pdf_io
 from .safeio import save_with_backup
+from .targets import entries_for_target
 
 
 # ---------------------------------------------------------------------------
@@ -131,20 +132,6 @@ def _append_start_row(engine: OpenpyxlEngine, sheet: str) -> int:
     return start
 
 
-def _copy_to_output(src: str, output: str,
-                    warnings: list[str] | None = None) -> str:
-    """Copy the template to *output* atomically, backing up an old result."""
-    if not output or os.path.abspath(output) == os.path.abspath(src):
-        return src
-    directory = os.path.dirname(os.path.abspath(output))
-    if directory and not os.path.isdir(directory):
-        os.makedirs(directory, exist_ok=True)
-    saved, _ = save_with_backup(
-        output, lambda tmp: shutil.copy2(src, tmp), backup=True,
-        warnings=warnings)
-    return saved
-
-
 def _batch_output(output_dir: str, base: str, index: int, total: int) -> str:
     stem, ext = os.path.splitext(base)
     if total > 1:
@@ -162,31 +149,17 @@ def _letter_to_index(letter: str) -> int:
 _MISSING = object()
 
 
-def raise_if_cancelled(should_stop) -> None:
-    """Abort a long batch when the GUI asked it to stop.
-
-    Cancellation is cooperative: the worker sets a flag and these checks unwind
-    the fill before it saves, so a cancelled run never writes a partial result.
-    """
-    if should_stop is not None and should_stop():
-        raise CancelledError("操作已取消。")
-
-
-def _warn_duplicate_target_headers(engine, sheet: str, header_row: int,
-                                   report: FillReport) -> None:
-    """Add a clear warning when the target table repeats a header name."""
-    try:
-        _, max_col = engine.dims(sheet)
-        row = engine.read_block(sheet, max(1, header_row), 1,
-                                max(1, header_row), max_col)
-    except AppError:
-        return
-    names = [clean_text(value) for value in (row[0] if row else [])]
+def _target_header_map(engine, sheet: str, header_row: int,
+                       report: FillReport) -> dict[str, str]:
+    """Resolve physical columns and warn about duplicates in a single read."""
+    row = engine.read_header(sheet, header_row)
+    names = [clean_text(value) for value in row]
     duplicated = duplicate_headers([name for name in names if name])
     if duplicated:
         report.warn(
             f"目标表头重复：{'、'.join(duplicated)}。按表头名映射只会写入第一列，"
             "建议改用列字母或先修改目标表头。")
+    return column_map(row)
 
 
 def _normalised_fields(fields: dict) -> dict[str, object]:
@@ -210,6 +183,7 @@ def _plan_slots(plan: list[FieldMapping],
     plan instead of once per row.
     """
     slots: list[tuple[int, FieldMapping, str]] = []
+    used = set()
     for mapping in plan:
         try:
             col_letter = resolve_column(mapping.target, header_map)
@@ -218,62 +192,93 @@ def _plan_slots(plan: list[FieldMapping],
         index = _letter_to_index(col_letter)
         if not 1 <= index <= _MAX_COL:
             raise FillError(f"目标列超出 Excel 范围：{mapping.target}")
+        if index in used:
+            raise FillError(f"目标列 {col_letter} 被多条映射同时使用。")
+        used.add(index)
         slots.append((index, mapping, norm_header(mapping.source)))
     return slots
 
 
-def _build_row(slots: list[tuple[int, FieldMapping, str]], fields: dict,
-               width: int, width_from_fields: bool) -> list[object]:
-    if width_from_fields and fields:
-        # No plan given: lay the fields out in order, one per column.
-        slots = [(i + 1, FieldMapping(target="", source=key), norm_header(key))
-                 for i, key in enumerate(fields)]
-    width = min(max(width, max((s for s, _, _ in slots), default=0), 1), _MAX_COL)
-    row: list[object] = ["" for _ in range(width)]
-    if not slots:
-        return row
-    normalised: dict[str, object] | None = None
-    for index, mapping, key in slots:
-        value = fields.get(mapping.source, _MISSING)
-        if value is _MISSING:
-            if normalised is None:
-                normalised = _normalised_fields(fields)
-            value = normalised.get(key, "")
-        value = "" if value is None else str(value)
-        if value == "" and mapping.default:
-            value = mapping.default
-        if index <= width:
-            row[index - 1] = apply_transform(value, mapping.transform)
+def cell_writer_from_plan(plan: list[FieldMapping], header_map: dict[str, str],
+                          *, include_missing: bool = False):
+    """Resolve columns once and emit only cells addressed by a mapping.
+
+    Padding a row up to a distant destination would both clear intermediate
+    template cells and allocate an openpyxl cell for every empty position.
+    """
+    slots = _plan_slots(plan, header_map)
+
+    def build(fields: dict) -> list[tuple[int, str]]:
+        if not slots:
+            if len(fields) > _MAX_COL:
+                raise FillError(f"一行数据超过 Excel 列上限（{_MAX_COL} 列）")
+            return [(index, apply_transform(value)) for index, value
+                    in enumerate(fields.values(), start=1)]
+        cells = []
+        normalised = None
+        for index, mapping, key in slots:
+            value = fields.get(mapping.source, _MISSING)
+            if value is _MISSING:
+                if normalised is None:
+                    normalised = _normalised_fields(fields)
+                value = normalised.get(key, _MISSING)
+                if value is _MISSING and not mapping.default and not include_missing:
+                    continue
+            if value is _MISSING or value is None or value == "":
+                value = mapping.default
+            cells.append((index, apply_transform(str(value), mapping.transform)))
+        return cells
+
+    return build
+
+
+def display_row(cells: list[tuple[int, str]], width: int) -> list[str]:
+    """Expand sparse cells only when a caller needs a rectangular row."""
+    width = max(width, max((column for column, _ in cells), default=0), 1)
+    row = [""] * min(width, _MAX_COL)
+    for column, value in cells:
+        row[column - 1] = value
     return row
 
 
 def row_values_from_plan(plan: list[FieldMapping], fields: dict,
                          header_map: dict[str, str], width: int) -> list[object]:
-    """Build a row where ``plan[i]`` writes the matching source field."""
-    slots = _plan_slots(plan, header_map) if plan else []
-    return _build_row(slots, fields, width, width_from_fields=not plan)
+    """Build a single rectangular row from a field mapping."""
+    return row_writer_from_plan(plan, header_map, width)(fields)
 
 
 def row_writer_from_plan(plan: list[FieldMapping], header_map: dict[str, str],
                          width: int):
-    """Return a reusable ``fields -> row`` callable for *plan*.
+    """Return a reusable fields-to-row callable for rectangular output."""
+    build_cells = cell_writer_from_plan(plan, header_map, include_missing=True)
 
-    Filling N records with :func:`row_values_from_plan` re-resolved every
-    column N times; this resolves the plan once and returns a closure, which is
-    what the batch fillers and the preview builders use.
-    """
-    slots = _plan_slots(plan, header_map) if plan else []
-
-    def build(fields: dict) -> list[object]:
-        return _build_row(slots, fields, width, width_from_fields=not plan)
+    def build(fields: dict) -> list[str]:
+        return display_row(build_cells(fields), width)
 
     return build
 
 
+def text_rows(records: list[dict], plan: list[FieldMapping],
+              header_map: dict[str, str], should_stop=None):
+    """Use the same filtering and row order for preview and execution."""
+    build_cells = cell_writer_from_plan(plan, header_map)
+    found = False
+    for index, record in enumerate(records, start=1):
+        if (index - 1) % 200 == 0:
+            raise_if_cancelled(should_stop)
+        cells = build_cells(record)
+        if any(value.strip() for _, value in cells):
+            found = True
+            yield index, cells
+    if not found:
+        raise DataError("没有可写入的字段值，请检查源数据和目标列映射。")
+
+
 def default_plan(records: list[dict], header_map: dict[str, str]) -> list[FieldMapping]:
     """Map every detected header to the matching source field by name."""
-    keys = list(records[0].keys()) if records else []
-    by_norm = {norm_header(key): key for key in keys}
+    by_norm = {}
+    for key in records[0] if records else ():
+        by_norm.setdefault(norm_header(key), key)
     return [FieldMapping(target=col, source=by_norm.get(key, key))
             for key, col in header_map.items()]
 
@@ -284,18 +289,19 @@ def default_plan(records: list[dict], header_map: dict[str, str]) -> list[FieldM
 
 def fill_from_images(request: ImageFillRequest,
                      ocr_engine: OcrEngine | None = None,
-                     should_stop=None) -> FillReport:
+                     should_stop=None, progress=None) -> FillReport:
     report = FillReport(title="图片识别批量填表")
     if not request.images:
         raise DataError("请至少选择一张图片。")
+    if request.mode not in ("grid", "fields"):
+        raise DataError(f"未知的填写方式：{request.mode}")
     if not request.target_path or not os.path.exists(request.target_path):
         raise DataError("请选择有效的目标表格文件。")
 
+    raise_if_cancelled(should_stop)
     engine_ocr = ocr_engine or get_ocr_engine(request.ocr_engine)
-    # PDFs are rendered to temporary page images so scanned documents follow
-    # exactly the same OCR pipeline as photos.
-    image_paths, temp_dir = pdf_io.expand_image_inputs(request.images)
-    try:
+    processed = 0
+    with closing(pdf_io.iter_image_inputs(request.images, should_stop=should_stop)) as pages:
         engine = OpenpyxlEngine()
         engine.open(request.target_path)
         try:
@@ -305,41 +311,39 @@ def fill_from_images(request: ImageFillRequest,
             if request.append and not request.clear_sheet and (anchor_row, anchor_col) == (1, 1):
                 anchor_row = _append_start_row(engine, sheet)
             if request.mode == "fields":
-                header_map = engine.header_map(sheet, request.header_row)
-                _warn_duplicate_target_headers(engine, sheet, request.header_row, report)
-                width = max(len(header_map), 1)
-                build_row = row_writer_from_plan(request.column_plan, header_map, width)
+                header_map = _target_header_map(engine, sheet, request.header_row, report)
+                build_cells = cell_writer_from_plan(request.column_plan, header_map)
             if request.clear_sheet:
-                ws = engine.worksheet(sheet)
-                ws.delete_rows(1, ws.max_row)
-                ws.delete_cols(1, ws.max_column)
+                engine.clear_sheet(sheet)
 
             cursor_row = anchor_row
-            for image_path in image_paths:
+            for image_path, source, name in pages:
+                processed += 1
                 raise_if_cancelled(should_stop)
+                if progress:
+                    progress(f"正在识别第 {processed} 张图片或页面：{name}")
                 if request.mode == "fields":
                     result = engine_ocr.recognize(image_path)
+                    raise_if_cancelled(should_stop)
                     fields = extract_ocr_fields(result.text, request.extraction_rules)
-                    if not any(clean_text(value) for value in fields.values()):
+                    cells = build_cells(fields)
+                    if not any(value.strip() for _, value in cells):
                         report.warn(
-                            f"{os.path.basename(image_path)}：未识别到可填写的字段内容，已跳过。")
+                            f"{name}：未识别到可填写的字段内容，已跳过。")
                         continue
-                    row = build_row(fields)
-                    engine.write_row(sheet, cursor_row, row)
+                    engine.write_cells(sheet, ((cursor_row, col, value) for col, value in cells))
                     report.add(FillRecord(
-                        target=f"{sheet}!{_col_letter(1)}{cursor_row}",
-                        value=str(row), source=os.path.basename(image_path), file=image_path,
+                        target=f"{sheet}!{_col_letter(cells[0][0])}{cursor_row}",
+                        value=" | ".join(value for _, value in cells),
+                        source=name, file=source,
                     ))
                     cursor_row += 1
                 else:
-                    result, prepared = engine_ocr.recognize_with_image(image_path)
-                    words = result.words_as_tuples()
-                    grid = build_grid_from_ocr(prepared, words)
-                    if not grid.used_lines and not grid.cells:
-                        grid = cluster_words_to_grid(words)
+                    _, grid = _recognize_grid(image_path, engine_ocr)
+                    raise_if_cancelled(should_stop)
                     matrix = grid.matrix()
                     if not matrix:
-                        report.warn(f"{os.path.basename(image_path)}：未识别到表格内容。")
+                        report.warn(f"{name}：未识别到表格内容。")
                         continue
                     # "写入位置" applies to the whole block: the first cell lands
                     # on the requested column.  Collect the rows and write them
@@ -353,8 +357,8 @@ def fill_from_images(request: ImageFillRequest,
                         report.add(FillRecord(
                             target=(f"{sheet}!{_col_letter(anchor_col)}"
                                     f"{cursor_row + len(block_rows) - 1}"),
-                            value=" | ".join(trimmed), source=os.path.basename(image_path),
-                            file=image_path,
+                            value=" | ".join(trimmed), source=name,
+                            file=source,
                         ))
                     if block_rows:
                         engine.write_block(sheet, cursor_row, anchor_col, block_rows)
@@ -362,7 +366,9 @@ def fill_from_images(request: ImageFillRequest,
             # Only persist on success and never in preview mode: saving in
             # ``finally`` would overwrite the target with a partial workbook.
             raise_if_cancelled(should_stop)
-            if request.dry_run:
+            if not report.records:
+                report.warn("没有识别到可填写的内容，已跳过保存。")
+            elif request.dry_run:
                 report.warn("预览模式：未保存任何文件。")
             else:
                 output = request.output_path or request.target_path
@@ -370,9 +376,7 @@ def fill_from_images(request: ImageFillRequest,
                 report.output_path = output
         finally:
             engine.close()
-    finally:
-        pdf_io.cleanup_temp_dir(temp_dir)
-    report.warn(f"共处理 {len(image_paths)} 张图片，写入 {report.written} 处。")
+    report.warn(f"共处理 {processed} 张图片或 PDF 页面，写入 {report.written} 处。")
     return report
 
 
@@ -380,8 +384,9 @@ def fill_from_images(request: ImageFillRequest,
 # Feature 2: text fill
 # ---------------------------------------------------------------------------
 
-def text_to_records(request: TextFillRequest) -> list[dict]:
+def text_to_records(request: TextFillRequest, should_stop=None) -> list[dict]:
     """Turn pasted text / a data file into normalised records."""
+    raise_if_cancelled(should_stop)
     if request.records:
         return list(request.records)
     if not request.text.strip():
@@ -389,7 +394,9 @@ def text_to_records(request: TextFillRequest) -> list[dict]:
     blocks = re.split(r"\n\s*\n|^\s*[-=—]{3,}\s*$", request.text, flags=re.M)
     blocks = [b for b in blocks if b.strip()]
     records: list[dict] = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        if index % 200 == 0:
+            raise_if_cancelled(should_stop)
         if request.extraction_rules:
             records.append(extract_fields(block, request.extraction_rules))
         else:
@@ -398,9 +405,9 @@ def text_to_records(request: TextFillRequest) -> list[dict]:
 
 
 def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = None,
-                   should_stop=None) -> FillReport:
+                   should_stop=None, progress=None) -> FillReport:
     report = FillReport(title="文字填表")
-    records = text_to_records(request)
+    records = text_to_records(request, should_stop)
     if not records:
         raise DataError("没有可填写的数据。")
     if not request.target_path or not os.path.exists(request.target_path):
@@ -411,36 +418,35 @@ def fill_from_text(request: TextFillRequest, engine: OpenpyxlEngine | None = Non
     try:
         sheet = request.sheet or eng.active()
         eng.set_active(sheet)
-        header_map = eng.header_map(sheet, request.header_row)
-        _warn_duplicate_target_headers(eng, sheet, request.header_row, report)
+        header_map = _target_header_map(eng, sheet, request.header_row, report)
         plan = request.column_plan or default_plan(records, header_map)
-        width = max(len(header_map), len(plan), 1)
         # Overwriting must start *below* the header row: writing at A1 would
         # replace the very headers the column mapping was resolved from.
         start_row = max(1, int(request.header_row or 1)) + 1
         if request.clear_sheet:
-            ws = eng.worksheet(sheet)
-            ws.delete_rows(1, ws.max_row)
-            ws.delete_cols(1, ws.max_column)
+            eng.clear_sheet(sheet)
             start_row = 1
         elif request.append:
             start_row = _append_start_row(eng, sheet)
-        # Resolve the plan once, then reuse it for every record.
-        build_row = row_writer_from_plan(plan, header_map, width)
-        pending: list[list[object]] = []
-        for offset, record in enumerate(records):
-            if offset % 200 == 0:
-                raise_if_cancelled(should_stop)
-            row = build_row(record)
-            pending.append(row)
-            report.add(FillRecord(
-                target=f"{sheet}!{_col_letter(1)}{start_row + offset}",
-                value=" | ".join(str(v) for v in row),
-                source=f"记录{offset + 1}", file=request.target_path,
-            ))
-        # One bulk write; a per-row call re-resolves the worksheet every time.
-        if pending:
-            eng.write_rows(sheet, start_row, pending)
+
+        def writes():
+            rows = text_rows(records, plan, header_map, should_stop)
+            for offset, (index, cells) in enumerate(rows):
+                if progress and offset % 500 == 0:
+                    progress(f"正在处理第 {index} / {len(records)} 条记录…")
+                row = start_row + offset
+                for column, value in cells:
+                    yield row, column, value
+                report.add(FillRecord(
+                    target=f"{sheet}!{_col_letter(cells[0][0])}{row}",
+                    value=" | ".join(value for _, value in cells),
+                    source=f"记录{index}", file=request.target_path,
+                ))
+
+        eng.write_cells(sheet, writes())
+        skipped = len(records) - len(report.records)
+        if skipped:
+            report.warn(f"有 {skipped} 行映射后内容为空，已跳过。")
         raise_if_cancelled(should_stop)
         if request.dry_run:
             report.warn("预览模式：未保存任何文件。")
@@ -472,7 +478,8 @@ def merge_sources(paths: list[str], sheet: str, header_row: int,
     index: dict[str, list[int]] = {}
     for path in paths:
         raise_if_cancelled(should_stop)
-        table = load_table(path, sheet=sheet, header_row=header_row)
+        table = load_table(path, sheet=sheet, header_row=header_row,
+                           should_stop=should_stop)
         for message in table.warnings:
             if message not in combined.warnings:
                 combined.warnings.append(message)
@@ -480,12 +487,13 @@ def merge_sources(paths: list[str], sheet: str, header_row: int,
             # First table with headers: take it as-is instead of rebuilding
             # every row, which is what a single-source merge always hits.
             combined.headers = list(table.headers)
-            combined.rows = list(table.rows)
+            combined.rows = table.rows
             for position, head in enumerate(combined.headers):
                 index.setdefault(head, []).append(position)
             continue
         # Union headers by occurrence, not just by name.
         seen: dict[str, int] = {}
+        original_width = len(combined.headers)
         placement: list[int] = []
         for head in table.headers:
             occurrence = seen.get(head, 0)
@@ -497,10 +505,19 @@ def merge_sources(paths: list[str], sheet: str, header_row: int,
                 position = len(combined.headers)
                 combined.headers.append(head)
                 positions.append(position)
-                for row in combined.rows:
-                    row.append("")
                 placement.append(position)
-        for row in table.rows:
+        padding = [""] * (len(combined.headers) - original_width)
+        if padding:
+            for row_index, row in enumerate(combined.rows):
+                if row_index % 500 == 0:
+                    raise_if_cancelled(should_stop)
+                row.extend(padding)
+        if table.headers == combined.headers:
+            combined.rows.extend(table.rows)
+            continue
+        for row_index, row in enumerate(table.rows):
+            if row_index % 500 == 0:
+                raise_if_cancelled(should_stop)
             new_row: list[object] = [""] * len(combined.headers)
             for i, position in enumerate(placement):
                 new_row[position] = row[i] if i < len(row) else ""
@@ -565,7 +582,21 @@ def _cell_text(value: object) -> str:
     return "" if value is None else str(value)
 
 
-def _entry_value(entry: MappingEntry, record: dict) -> str:
+def resolve_mapping_sources(entries: list[MappingEntry], fields: dict) -> list[MappingEntry]:
+    """Bind source names once per batch, preferring exact keys such as 姓名_2."""
+    lookup = {}
+    for name in fields:
+        lookup.setdefault(norm_header(name), name)
+    mappings = []
+    for entry in entries:
+        source = entry.source
+        if source not in fields:
+            source = lookup.get(norm_header(source), source)
+        mappings.append(replace(entry, source=source))
+    return mappings
+
+
+def mapping_value(entry: MappingEntry, record: dict) -> str:
     """Resolve one cross-file mapping value, including its empty-cell default."""
     value = record.get(entry.source, _MISSING)
     if value is _MISSING or value is None or value == "":
@@ -573,89 +604,40 @@ def _entry_value(entry: MappingEntry, record: dict) -> str:
     return apply_transform(value, entry.transform)
 
 
-def _token_spans(text: str, tokens: list[tuple[str, str]]) -> list[tuple[int, int, str]]:
-    """Find non-overlapping placeholder spans, longest token first.
-
-    ``{{姓名}}`` must win over ``{姓名}`` (which is a substring of it), hence
-    the length sort.
-    """
-    ordered = sorted(tokens, key=lambda item: -len(item[0]))
-    spans: list[tuple[int, int, str]] = []
-    cursor = 0
-    while cursor < len(text):
-        match = None
-        for token, replacement in ordered:
-            if token and text.startswith(token, cursor):
-                match = (cursor, cursor + len(token), replacement)
-                break
-        if match is None:
-            cursor += 1
-            continue
-        spans.append(match)
-        cursor = match[1]
-    return spans
-
-
-def _replace_in_paragraph(paragraph, tokens: list[tuple[str, str]]) -> bool:
-    """Replace placeholders inside one paragraph, preserving run formatting.
-
-    The old implementation flattened the whole paragraph into its first run,
-    which silently dropped bold/colour/font settings for the rest of the text.
-    Here only runs that actually overlap a placeholder are rewritten; every
-    other run is left completely untouched.
-    """
+def _replace_in_paragraph(paragraph, pattern, values: dict[str, str],
+                          counts: dict[str, int]) -> None:
+    """Match once against the original runs, never against inserted values."""
     runs = paragraph.runs
-    if not runs:
-        full = paragraph.text
-        spans = _token_spans(full, tokens)
-        if not spans:
-            return False
-        paragraph.add_run(_apply_spans(full, spans))
-        return True
-
     texts = [run.text or "" for run in runs]
     full = "".join(texts)
-    spans = _token_spans(full, tokens)
+    spans = []
+    for match in pattern.finditer(full):
+        key = match.group(1) or match.group(2)
+        counts[key] += 1
+        spans.append((match.start(), match.end(), values[key]))
     if not spans:
-        return False
+        return
 
-    # Character range each run covers in the concatenated paragraph.
-    ranges: list[tuple[int, int]] = []
-    cursor = 0
-    for text in texts:
-        ranges.append((cursor, cursor + len(text)))
-        cursor += len(text)
-
-    for index, (start, end) in enumerate(ranges):
-        overlapping = [span for span in spans if span[0] < end and span[1] > start]
-        if not overlapping:
-            continue
-        parts: list[str] = []
-        position = start
-        while position < end:
-            span = next((s for s in overlapping if s[0] <= position < s[1]), None)
-            if span is None:
-                parts.append(full[position])
-                position += 1
-                continue
-            # The replacement is emitted by the run that starts the placeholder;
-            # later runs inside the same placeholder drop their characters.
-            if position == span[0]:
-                parts.append(span[2])
-            position = min(span[1], end)
-        runs[index].text = "".join(parts)
-    return True
-
-
-def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
-    parts: list[str] = []
-    cursor = 0
-    for start, end, replacement in spans:
-        parts.append(text[cursor:start])
-        parts.append(replacement)
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts)
+    # Only the first run of a split token receives the replacement. Keep
+    # styles and untouched runs intact, even with several matches in a run.
+    start = 0
+    index = 0
+    for run, text in zip(runs, texts):
+        end = start + len(text)
+        cursor = start
+        parts = []
+        while index < len(spans) and spans[index][0] < end:
+            left, right, value = spans[index]
+            if left >= start:
+                parts.extend((full[cursor:left], value))
+            cursor = min(end, right)
+            if right > end:
+                break
+            index += 1
+        if cursor > start:
+            parts.append(full[cursor:end])
+            run.text = "".join(parts)
+        start = end
 
 
 def _iter_docx_paragraphs(container):
@@ -665,7 +647,7 @@ def _iter_docx_paragraphs(container):
     table cell, a nested table or a page header/footer used to be ignored even
     though users clearly expect them to be filled.
     """
-    seen: set[int] = set()
+    seen = set()
 
     def walk(parent):
         for paragraph in getattr(parent, "paragraphs", []):
@@ -673,9 +655,11 @@ def _iter_docx_paragraphs(container):
         for table in getattr(parent, "tables", []):
             for row in table.rows:
                 for cell in row.cells:
-                    if id(cell) in seen:  # merged cells repeat the same object
+                    # python-docx can create new wrappers for the same merged
+                    # cell and reuse ids of wrappers from previous rows.
+                    if cell._tc in seen:
                         continue
-                    seen.add(id(cell))
+                    seen.add(cell._tc)
                     yield from walk(cell)
 
     yield from walk(container)
@@ -686,7 +670,7 @@ def _iter_docx_paragraphs(container):
                 part = getattr(section, name, None)
             except Exception:  # noqa: BLE001 - malformed section definition
                 part = None
-            if part is not None:
+            if part is not None and not part.is_linked_to_previous:
                 yield from walk(part)
 
 
@@ -703,54 +687,59 @@ def _iter_pptx_text_frames(shape):
             yield from _iter_pptx_text_frames(child)
 
 
-def _replace_in_runs(container, mapping: dict[str, str]) -> int:
-    """Replace ``{key}`` / ``{{key}}`` placeholders across a container's runs.
-
-    ``container`` is anything exposing ``paragraphs`` (a docx ``Document`` /
-    table cell / header, or a pptx ``TextFrame``).
-    """
-    if not mapping:
-        return 0
-    tokens = [(token, str(mapping[key]))
-              for key in mapping
-              for token in ("{{" + key + "}}", "{" + key + "}")]
-    count = 0
-    for paragraph in container.paragraphs:
-        if "{" not in (paragraph.text or ""):
-            continue
-        if _replace_in_paragraph(paragraph, tokens):
-            count += 1
-    return count
+def _pptx_paragraphs(prs):
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            for frame in _iter_pptx_text_frames(shape):
+                yield from frame.paragraphs
 
 
-def _replace_in_docx(document, mapping: dict[str, str]) -> int:
-    """Replace placeholders in body text, tables, headers and footers."""
-    if not mapping:
-        return 0
-    tokens = [(token, str(mapping[key]))
-              for key in mapping
-              for token in ("{{" + key + "}}", "{" + key + "}")]
-    count = 0
-    for paragraph in _iter_docx_paragraphs(document):
-        if "{" not in (paragraph.text or ""):
-            continue
-        if _replace_in_paragraph(paragraph, tokens):
-            count += 1
-    return count
+def _fill_placeholders(paragraphs, entries: list[MappingEntry], record: dict,
+                       output: str, report: FillReport, should_stop) -> None:
+    placeholders = [entry for entry in entries if entry.target.kind.endswith("_placeholder")]
+    if not placeholders:
+        return
+    values = {}
+    for entry in placeholders:
+        key = entry.target.placeholder.strip()
+        if not key or key in values:
+            raise FillError(f"占位符为空或重复：{key}")
+        values[key] = mapping_value(entry, record)
+    # Match both brace styles, including the spaces accepted by the GUI.
+    keys = "|".join(re.escape(key) for key in sorted(values, key=len, reverse=True))
+    pattern = re.compile(r"\{\{\s*(" + keys + r")\s*\}\}|\{\s*(" + keys + r")\s*\}")
+    counts = dict.fromkeys(values, 0)
+    for index, paragraph in enumerate(paragraphs):
+        if index % 100 == 0:
+            raise_if_cancelled(should_stop)
+        if "{" in paragraph.text:
+            _replace_in_paragraph(paragraph, pattern, values, counts)
+    for entry in placeholders:
+        ref = entry.target
+        key = ref.placeholder.strip()
+        count = counts[key]
+        if not count:
+            report.warn(f"{os.path.basename(output)}：未找到占位符 {key}。")
+        report.add(FillRecord(target=ref.describe(), value=values[key],
+                              source=entry.source, file=output, ok=bool(count),
+                              message=f"替换 {count} 处" if count else "未找到占位符"))
 
 
 def _apply_docx(path: str, output: str, entries: list[MappingEntry],
-                record_index: int, record: dict, report: FillReport,
-                backup: bool = False, rows_key: str = "_rows") -> None:
+                record: dict, report: FillReport, rows_data: list[list[object]],
+                should_stop=None) -> None:
     try:
         import docx  # type: ignore
     except Exception as exc:
         raise DataError("未安装 python-docx，无法写入 Word 文件。") from exc
     document = docx.Document(path)
+    _fill_placeholders(_iter_docx_paragraphs(document), entries, record, output,
+                       report, should_stop)
     for entry in entries:
+        raise_if_cancelled(should_stop)
         ref = entry.target
-        value = _entry_value(entry, record)
         if ref.kind == "docx_table_cell":
+            value = mapping_value(entry, record)
             if ref.table < 0 or ref.table >= len(document.tables):
                 raise FillError(f"Word 表格序号超出范围：{ref.table}")
             table = document.tables[ref.table]
@@ -765,13 +754,11 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
             if ref.table < 0 or ref.table >= len(document.tables):
                 raise FillError(f"Word 表格序号超出范围：{ref.table}")
             table = document.tables[ref.table]
-            rows_data = record.get(rows_key) or []
-            if not isinstance(rows_data, list) or not rows_data:
-                continue
             if ref.row_start < 0 or ref.row_start >= len(table.rows):
                 raise FillError(f"Word 表格{ref.table + 1} 起始行超出范围：{ref.row_start}")
             header = [cell.text for cell in table.rows[ref.row_start].cells]
             for r_offset, data_row in enumerate(rows_data):
+                raise_if_cancelled(should_stop)
                 target_row = ref.row_start + 1 + r_offset
                 if target_row >= len(table.rows):
                     table.add_row()
@@ -784,28 +771,23 @@ def _apply_docx(path: str, output: str, entries: list[MappingEntry],
                     _set_docx_cell(cells[c_index], _cell_text(value))
                 report.add(FillRecord(target=ref.describe(), value="行" + str(r_offset + 1),
                                       source=entry.source, file=output))
-        elif ref.kind == "docx_placeholder":
-            mapping = {ref.placeholder: value}
-            count = _replace_in_docx(document, mapping)
-            report.add(FillRecord(target=ref.describe(), value=value,
-                                  source=entry.source, file=output,
-                                  message=f"替换 {count} 处" if count else "未找到占位符"))
-    save_with_backup(output, lambda tmp: document.save(tmp), backup=backup,
-                     warnings=report.warnings)
+    raise_if_cancelled(should_stop)
+    save_with_backup(output, document.save, warnings=report.warnings)
 
 
 def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
-                record_index: int, record: dict, report: FillReport,
-                backup: bool = False) -> None:
+                record: dict, report: FillReport, should_stop=None) -> None:
     try:
         from pptx import Presentation  # type: ignore
     except Exception as exc:
         raise DataError("未安装 python-pptx，无法写入 PPT 文件。") from exc
     prs = Presentation(path)
+    _fill_placeholders(_pptx_paragraphs(prs), entries, record, output, report, should_stop)
     for entry in entries:
+        raise_if_cancelled(should_stop)
         ref = entry.target
-        value = _entry_value(entry, record)
         if ref.kind == "pptx_table_cell":
+            value = mapping_value(entry, record)
             if ref.slide < 0 or ref.slide >= len(prs.slides):
                 raise FillError(f"PPT 页码超出范围：{ref.slide + 1}")
             slide = prs.slides[ref.slide]
@@ -818,18 +800,8 @@ def _apply_pptx(path: str, output: str, entries: list[MappingEntry],
             _set_pptx_cell(table.cell(ref.row, ref.col), value)
             report.add(FillRecord(target=ref.describe(), value=value,
                                   source=entry.source, file=output))
-        elif ref.kind == "pptx_placeholder":
-            mapping = {ref.placeholder: value}
-            replaced = 0
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    for text_frame in _iter_pptx_text_frames(shape):
-                        replaced += _replace_in_runs(text_frame, mapping)
-            report.add(FillRecord(target=ref.describe(), value=value,
-                                  source=entry.source, file=output,
-                                  message=f"替换 {replaced} 处" if replaced else "未找到占位符"))
-    save_with_backup(output, lambda tmp: prs.save(tmp), backup=backup,
-                     warnings=report.warnings)
+    raise_if_cancelled(should_stop)
+    save_with_backup(output, prs.save, warnings=report.warnings)
 
 
 def _find_table_shape(slide, table_index: int):
@@ -839,41 +811,25 @@ def _find_table_shape(slide, table_index: int):
     return None
 
 
-def entries_for_target(entries: list[MappingEntry], target: str) -> list[MappingEntry]:
-    """Keep only the mappings that apply to *target*.
-
-    A mapping applies when its target kind matches the file extension and its
-    ``file`` is either empty (any compatible target) or matches *target* by
-    full path or basename.
-    """
-    base = os.path.basename(target)
-    lower = target.lower()
-    matched: list[MappingEntry] = []
-    for entry in entries:
-        kind_exts = KIND_EXTENSIONS.get(entry.target.kind)
-        if kind_exts and not lower.endswith(kind_exts):
-            continue
-        ref_file = entry.target.file
-        if not ref_file:
-            matched.append(entry)
-            continue
-        if os.path.abspath(ref_file) == os.path.abspath(target) or os.path.basename(ref_file) == base:
-            matched.append(entry)
-    return matched
-
-
 def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
-                records: list[dict], report: FillReport,
-                sheet_name: str = "", backup: bool = False,
-                should_stop=None, rows_key: str = "_rows") -> None:
+                records: list[dict], report: FillReport, rows_data: list[list[object]],
+                sheet_name: str = "", should_stop=None) -> None:
     eng = get_spreadsheet_engine("direct")
     eng.open(path)
     try:
         sheet = sheet_name or eng.active()
-        # Buffer cell writes per worksheet and hand the engine one batched call
-        # instead of a ``write_value`` per cell: that path re-resolved the
-        # worksheet and re-parsed the coordinate for every single cell, which
-        # dominated a column-wise fill of a large source table.
+        # Resolve coordinates once. Keep the original entry order when a
+        # whole-table write overlaps individual cells in the first record.
+        plan = []
+        for entry in entries:
+            ref = entry.target
+            start, col = split_anchor(ref.cell or "A1")
+            target_sheet = eng.sheet_name(ref.sheet or sheet)
+            step = max(1, ref.row) if ref.kind == "xlsx_cell" else 1
+            if start + step * (len(records) - 1) > _MAX_ROW:
+                raise FillError(f"单元格行号超出 Excel 范围：{target_sheet}!{ref.cell}")
+            plan.append((entry, target_sheet, start, col, _col_letter(col), step))
+
         pending: dict[str, list[tuple[int, int, object]]] = {}
 
         def flush() -> None:
@@ -884,57 +840,38 @@ def _apply_xlsx(path: str, output: str, entries: list[MappingEntry],
         for index, record in enumerate(records):
             if index % 200 == 0:
                 raise_if_cancelled(should_stop)
-            for entry in entries:
+                flush()
+            for entry, target_sheet, start, col, letter, step in plan:
                 ref = entry.target
-                value = _entry_value(entry, record)
-                target_sheet = ref.sheet or sheet
-                if ref.kind == "xlsx_cell":
-                    coord = ref.cell or "A1"
-                    advance = ref.row if ref.row > 0 else 1
-                    if index > 0:
-                        coord = _advance_coord(coord, advance * index)
-                    row_index, col_index = split_anchor(coord)
-                    pending.setdefault(target_sheet, []).append(
-                        (row_index, col_index, value))
-                    report.add(FillRecord(target=f"{target_sheet}!{coord}", value=value,
-                                          source=entry.source, file=output))
-                elif ref.kind == "xlsx_rows":
-                    # The whole source table is written once, not once per record.
-                    if index > 0:
-                        continue
-                    rows = record.get(rows_key)
-                    if not rows:
-                        report.warn("没有可写入的行数据（_rows 为空）。")
-                        continue
-                    start_row, start_col = split_anchor(ref.cell or "A1")
-                    # Keep the on-sheet order: buffered cell writes land first.
-                    flush()
-                    written = eng.write_block(target_sheet, start_row, start_col, rows)
-                    report.add(FillRecord(target=ref.describe(), value=f"写入{written}行",
-                                          source=entry.source, file=output))
-                else:
-                    raise FillError(f"不支持的目标类型：{ref.kind}")
+                if ref.kind == "xlsx_rows":
+                    if index == 0:
+                        flush()
+                        for offset in range(0, len(rows_data), 500):
+                            raise_if_cancelled(should_stop)
+                            eng.write_block(target_sheet, start + offset, col,
+                                            rows_data[offset:offset + 500])
+                        report.add(FillRecord(target=ref.describe(), value=f"写入{len(rows_data)}行",
+                                              source=entry.source, file=output))
+                    continue
+                row = start + step * index
+                value = mapping_value(entry, record)
+                pending.setdefault(target_sheet, []).append((row, col, value))
+                report.add(FillRecord(target=f"{target_sheet}!{letter}{row}", value=value,
+                                      source=entry.source, file=output))
         flush()
-        eng.save(output, backup=backup, warnings=report.warnings)
+        raise_if_cancelled(should_stop)
+        eng.save(output, warnings=report.warnings)
     finally:
         eng.close()
 
 
-def _advance_coord(coord: str, steps: int) -> str:
-    if steps <= 0:
-        return coord
-    match = re.match(r"^(\$?[A-Za-z]{1,3})(\$?\d{1,7})$", coord)
-    if not match:
-        return coord
-    prefix, row_part = match.group(1), match.group(2)
-    row = int(re.sub(r"[^0-9]", "", row_part))
-    if row + steps > _MAX_ROW:
-        raise FillError(f"单元格行号超出 Excel 范围：{coord} + {steps}")
-    return f"{prefix}{row + steps}"
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _planned_output(output_dir: str, target: str, index: int, total: int,
-                    overwrite: bool, reserved: set[str]) -> tuple[str, bool]:
+                    overwrite: bool, reserved: set[str],
+                    inputs: set[str]) -> tuple[str, bool]:
     """Return ``(output path, renamed)`` for one generated file.
 
     Protects two things that used to be silent data loss:
@@ -944,39 +881,28 @@ def _planned_output(output_dir: str, target: str, index: int, total: int,
       planned in this same run (two ``A/员工.xlsx`` and ``B/员工.xlsx`` used to
       write the same path, so the second silently replaced the first).
     """
+    target_key = _path_key(target)
     out = _batch_output(output_dir, os.path.basename(target), index, total)
-    if os.path.abspath(out) == os.path.abspath(target) and not overwrite:
+    if _path_key(out) == target_key and not overwrite:
         stem, ext = os.path.splitext(os.path.basename(target))
         suffix = f"_{index + 1:03d}" if total > 1 else ""
         out = os.path.join(output_dir, f"{stem}{suffix}_filled{ext}")
-    unique = _unique_output(out, reserved, overwrite)
-    return unique, unique != out
-
-
-def _unique_output(path: str, reserved: set[str], overwrite: bool) -> str:
-    """Pick a path that does not clobber an existing file or a planned one."""
-    def taken(candidate: str) -> bool:
-        absolute = os.path.abspath(candidate)
-        if absolute in reserved:
-            return True
-        # Even with overwrite=True two outputs of this run must not share a
-        # name; only files that existed before the run may be replaced.
-        return not overwrite and os.path.exists(candidate)
-
-    if not taken(path):
-        reserved.add(os.path.abspath(path))
-        return path
-    stem, ext = os.path.splitext(path)
-    counter = 2
+    stem, ext = os.path.splitext(out)
+    counter = 1
+    candidate = out
     while True:
-        candidate = f"{stem}-{counter}{ext}"
-        if not taken(candidate):
-            reserved.add(os.path.abspath(candidate))
-            return candidate
+        key = _path_key(candidate)
+        # Even overwrite=True must never replace a different template that
+        # a later iteration still needs to read, or a selected source file.
+        protected = key in inputs and key != target_key
+        if key not in reserved and not protected and (overwrite or not os.path.exists(candidate)):
+            reserved.add(key)
+            return candidate, candidate != out
         counter += 1
+        candidate = f"{stem}-{counter}{ext}"
 
 
-def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
+def fill_cross_files(request: CrossFillRequest, should_stop=None, progress=None) -> FillReport:
     report = FillReport(title="跨文件填表")
     if not request.source_paths:
         raise DataError("请选择至少一个源文件。")
@@ -985,21 +911,16 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
     if not request.mappings:
         raise DataError("请至少添加一条字段映射。")
 
-    sources = merge_sources(request.source_paths, request.source_sheet, request.source_header_row)
-    records = sources.as_records()
+    if progress:
+        progress(f"正在读取 {len(request.source_paths)} 个源文件…")
+    sources = merge_sources(request.source_paths, request.source_sheet,
+                            request.source_header_row, should_stop=should_stop)
+    records = sources.as_records(should_stop=should_stop)
     if not records:
         raise DataError("源文件没有数据行。")
     for message in sources.warnings:
         report.warn(message)
-    # Make the raw row set available to "fill rows" targets (xlsx_rows / table_rows).
-    raw_rows = [list(row) for row in sources.rows]
-    # A source column could itself be called ``_rows``; pick a key that does not
-    # collide so that column's data is never overwritten by the row payload.
-    rows_key = "_rows"
-    while rows_key in (records[0] if records else {}):
-        rows_key = "_" + rows_key
-    for record in records:
-        record[rows_key] = raw_rows
+    mappings = resolve_mapping_sources(request.mappings, records[0])
     report.warn(f"源数据：{len(records)} 行 / {len(sources.headers)} 列。")
 
     output_dir = request.output_dir or os.path.dirname(request.target_paths[0]) or "."
@@ -1007,7 +928,7 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
     if request.dry_run:
         planned: list[str] = []
         for target in request.target_paths:
-            entries = entries_for_target(request.mappings, target)
+            entries = entries_for_target(mappings, target)
             if not entries:
                 planned.append(f"{os.path.basename(target)}（无映射，跳过）")
                 continue
@@ -1022,52 +943,53 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
         report.output_path = output_dir
         return report
 
-    os.makedirs(output_dir, exist_ok=True)
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as exc:
+        raise FillError(f"无法创建输出目录 {output_dir}：{exc}") from exc
+    inputs = {_path_key(path) for path in request.source_paths + request.target_paths}
     reserved: set[str] = set()
+    generated = 0
     renamed: list[str] = []
 
     def plan(target: str, index: int, total: int) -> str:
         out, changed = _planned_output(
-            output_dir, target, index, total, request.overwrite, reserved)
+            output_dir, target, index, total, request.overwrite, reserved, inputs)
         if changed and len(renamed) < 5:
             renamed.append(f"{os.path.basename(target)} → {os.path.basename(out)}")
         return out
 
-    for target in request.target_paths:
+    for number, target in enumerate(request.target_paths, start=1):
         raise_if_cancelled(should_stop)
         base = os.path.basename(target)
+        if progress:
+            progress(f"正在填写第 {number} / {len(request.target_paths)} 个目标：{base}")
         lower = target.lower()
-        entries = entries_for_target(request.mappings, target)
+        entries = entries_for_target(mappings, target)
         if not entries:
             report.warn(f"跳过 {base}：没有适用于该目标的映射。")
             continue
         try:
+            # Read the template directly. Only publish a fully populated file,
+            # with a single backup at save time, even for in-place fills.
             if lower.endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
                 out = plan(target, 0, 1)
-                _copy_to_output(target, out, report.warnings)
-                _apply_xlsx(target, out, entries, records, report,
-                            sheet_name=request.sheet_for_target,
-                            backup=os.path.abspath(out) == os.path.abspath(target),
-                            should_stop=should_stop, rows_key=rows_key)
-            elif lower.endswith((".docx", ".docm")):
-                used = records if request.batch_by_row else [records[0]]
-                for index, record in enumerate(used):
-                    raise_if_cancelled(should_stop)
-                    out = plan(target, index, len(used))
-                    _copy_to_output(target, out, report.warnings)
-                    _apply_docx(target, out, entries, index, record, report,
-                                backup=os.path.abspath(out) == os.path.abspath(target),
-                                rows_key=rows_key)
-            elif lower.endswith((".pptx", ".pptm")):
-                used = records if request.batch_by_row else [records[0]]
-                for index, record in enumerate(used):
-                    raise_if_cancelled(should_stop)
-                    out = plan(target, index, len(used))
-                    _copy_to_output(target, out, report.warnings)
-                    _apply_pptx(target, out, entries, index, record, report,
-                                backup=os.path.abspath(out) == os.path.abspath(target))
-            else:
-                report.warn(f"跳过不支持的目标文件：{base}")
+                _apply_xlsx(target, out, entries, records, report, sources.rows,
+                            sheet_name=request.sheet_for_target, should_stop=should_stop)
+                generated += 1
+                continue
+            used = records if request.batch_by_row else records[:1]
+            for index, record in enumerate(used):
+                raise_if_cancelled(should_stop)
+                if progress and len(used) > 1:
+                    progress(f"{base}：正在生成第 {index + 1} / {len(used)} 份…")
+                out = plan(target, index, len(used))
+                if lower.endswith((".docx", ".docm")):
+                    _apply_docx(target, out, entries, record, report, sources.rows,
+                                should_stop=should_stop)
+                else:
+                    _apply_pptx(target, out, entries, record, report, should_stop=should_stop)
+                generated += 1
         except CancelledError:
             raise
         except AppError as exc:
@@ -1083,7 +1005,7 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
             "为避免覆盖已有文件或互相覆盖，以下输出已自动改名："
             + "；".join(renamed) + more)
     report.output_path = output_dir
-    report.warn(f"已生成 {len(request.target_paths)} 个目标文件于 {output_dir}")
+    report.warn(f"已生成 {generated} 个目标文件于 {output_dir}")
     return report
 
 
@@ -1091,16 +1013,29 @@ def fill_cross_files(request: CrossFillRequest, should_stop=None) -> FillReport:
 # Preview helpers (used by the GUI)
 # ---------------------------------------------------------------------------
 
-def preview_image(image_path: str, ocr_engine: OcrEngine | None = None,
-                  engine_pref: str = "auto") -> dict:
-    engine = ocr_engine or get_ocr_engine(engine_pref)
+def _recognize_grid(image_path: str, engine: OcrEngine):
     result, prepared = engine.recognize_with_image(image_path)
     words = result.words_as_tuples()
     grid = build_grid_from_ocr(prepared, words)
     if not grid.used_lines and not grid.cells:
         grid = cluster_words_to_grid(words)
+    return result, grid
+
+
+def preview_image(image_path: str, ocr_engine: OcrEngine | None = None,
+                  engine_pref: str = "auto", should_stop=None) -> dict:
+    raise_if_cancelled(should_stop)
+    engine = ocr_engine or get_ocr_engine(engine_pref)
+    with closing(pdf_io.iter_image_inputs([image_path], 1, should_stop)) as pages:
+        page = next(pages, None)
+        if page is None:
+            raise DataError("PDF 没有可预览的页面。")
+        path, _, name = page
+        result, grid = _recognize_grid(path, engine)
+        raise_if_cancelled(should_stop)
     return {
         "path": image_path,
+        "label": name,
         "text": result.text,
         "words": [(w.text, w.x, w.y, w.w, w.h) for w in result.words],
         "engine": result.engine,

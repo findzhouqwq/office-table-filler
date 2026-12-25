@@ -53,6 +53,26 @@ class ValidationTests(unittest.TestCase):
     def test_empty_records_is_error(self):
         self.assertFalse(validation.validate_records([]).ok)
 
+    def test_zero_is_present_and_records_with_different_keys_are_distinct(self):
+        result = validation.validate_records([{"编号": 0}, {"编号": False}],
+                                             required_fields=["编号"])
+        self.assertTrue(result.ok)
+        result = validation.validate_records([{"姓名": "甲"}, {"部门": "甲"}])
+        self.assertFalse(result.warnings)
+
+    def test_large_duplicate_report_has_a_bounded_sample_and_total(self):
+        result = validation.validate_records([{"姓名": "甲"}] * 1001)
+        self.assertEqual(len(result.warnings), 51)
+        self.assertIn("1000", result.warnings[-1].message)
+
+    def test_duplicate_placeholder_is_checked_per_template(self):
+        mappings = [MappingEntry("姓名", TargetRef("docx_placeholder", file=name, placeholder="姓名"))
+                    for name in ("A.docx", "B.docx")]
+        targets = ["A.docx", "B.docx"]
+        self.assertTrue(validation.validate_cross_mappings(mappings, ["姓名"], targets).ok)
+        mappings.append(MappingEntry("员工", TargetRef("docx_placeholder", placeholder="姓名")))
+        self.assertFalse(validation.validate_cross_mappings(mappings, ["姓名"], targets).ok)
+
     def test_mapping_entry_checks(self):
         ok = MappingEntry(
             source="姓名",

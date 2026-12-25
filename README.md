@@ -3,6 +3,15 @@
 一个 Windows 桌面工具，用图形界面把各种来源的数据批量填进表格 / 文档。
 主要适配 **Microsoft Office**（Excel / Word / PowerPoint），同时适配 **WPS Office** 与 **OnlyOffice**。
 
+## 下载与运行
+
+在 [v1.4.12 发布页](https://github.com/findzhouqwq/office-table-filler/releases/tag/v1.4.12) 下载对应的 ZIP 和 `SHA256SUMS`。本次更新保留未映射列的公式，加快大表处理，并支持取消任务。[更新日志](CHANGELOG.md)
+
+- **Windows x64 便携版**，完整解压 `TableFiller-1.4.12-windows-x64.zip`，保留同目录的 `_internal` 文件夹，双击 `TableFiller.exe`。包内已包含 Python 和 RapidOCR 模型。
+- **源码版**，安装带 `py` 启动器的 Python 3.12，解压 `app-1.4.12.zip` 后双击 `run.bat`，首次运行需联网安装依赖。
+
+在下载目录打开 PowerShell，运行 `Get-FileHash *.zip -Algorithm SHA256`，将所下载文件的哈希与 `SHA256SUMS` 对照。此版本未签名，Windows 可能显示“未知发布者”。安装向导需要签名清单，请使用上面的启动方式。
+
 ## 三种填表方式
 
 | 页面 | 功能 | 典型场景 |
@@ -84,7 +93,7 @@ Linux：`~/.config/TableFiller/templates`），可用环境变量 `TABLE_FILLER_
 > COM 引擎保留给脚本或后续扩展使用。直接读写引擎不保留图表、透视表等复杂对象，
 > 需要保留时请在 Office / WPS 中打开结果复核。
 
-## 图形化安装程序（推荐）
+## 图形化安装程序（适用于带签名清单的版本）
 
 `installer/` 目录提供与常见 Windows 软件一致的**向导式图形安装程序**，
 全程无命令框（黑色控制台窗口）：
@@ -123,10 +132,10 @@ Linux：`~/.config/TableFiller/templates`），可用环境变量 `TABLE_FILLER_
 
 ```powershell
 $env:TABLEFILLER_SIGNING_KEY = 'D:\keys\tablefiller-signing.xml'
-pwsh -File installer\sign-release.ps1 -Version 1.4.11
+pwsh -File installer\sign-release.ps1 -Version 1.4.12
 ```
 
-生成 `dist\app-1.4.11.zip`、`dist\manifest-1.4.11.json`、`dist\manifest-1.4.11.sig` 后，作为 GitHub Release 资产上传；
+生成 `dist\app-1.4.12.zip`、`dist\manifest-1.4.12.json`、`dist\manifest-1.4.12.sig` 后，作为 GitHub Release 资产上传；
 安装程序先从 `releases/latest/download/` 获取，若找不到自身版本的清单（例如已有更新版本发布），
 再回退到 `releases/download/v<版本>/`。资产名带版本号，
 可避免 CDN / 镜像缓存把旧版本的清单或安装包混进新版本。
@@ -155,7 +164,7 @@ installer\build-setup.bat
 ```
 
 脚本会自动安装 `ps2exe` 模块并生成 `installer\TableFiller-Setup.exe`
-（无控制台、带图标、版本 1.4.11.0）。分发该 EXE 即可；若希望窗口标题也显示图标，
+（无控制台、带图标、版本 1.4.12.0）。发布对应的程序包和签名清单后即可分发该 EXE。若希望窗口标题也显示图标，
 可将 `installer\TableFiller.ico` 与 EXE 放在同一目录。
 
 ## 安装
@@ -213,14 +222,10 @@ OCR 说明：默认引擎是 **RapidOCR（中文 + 英文）**，安装时自动
 ## 打包为 exe
 
 ```bat
-pyinstaller --noconfirm --windowed --name TableFiller --add-data "app;app" main.py
+pyinstaller --noconfirm --windowed --name TableFiller --icon installer\TableFiller.ico --collect-all rapidocr_onnxruntime --add-data "app;app" main.py
 ```
 
-或直接运行 `build.bat`。
-
-> 打包后 OCR 模型需要一并带上。`build.bat` 中已包含
-> `--add-data ".venv\Lib\site-packages\rapidocr_onnxruntime;rapidocr_onnxruntime"`，
-> 并设置 `--collect-all rapidocr_onnxruntime`。
+也可直接运行 `build.bat`。脚本通过 `--collect-all rapidocr_onnxruntime` 收集 OCR 模型。分发便携版时，请压缩整个 `dist\TableFiller` 目录。
 
 ## 项目结构
 

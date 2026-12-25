@@ -23,13 +23,14 @@ echo [build] packaging ...
     --clean ^
     --windowed ^
     --name TableFiller ^
+    --icon installer\TableFiller.ico ^
     --collect-all rapidocr_onnxruntime ^
     --add-data "app;app" ^
     main.py
 if errorlevel 1 goto :err
 
 echo.
-echo [done] dist\TableFiller.exe
+echo [done] dist\TableFiller\TableFiller.exe
 exit /b 0
 
 :err

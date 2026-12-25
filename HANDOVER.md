@@ -37,7 +37,9 @@
 
 ### 2.2 安装
 
-推荐使用图形化安装程序（详见 README「图形化安装程序」章节）：
+v1.4.12 可完整解压 Windows x64 便携版后运行 `TableFiller.exe`，也可解压源码包后运行 `run.bat`。下载和校验方式见 [README](README.md)。
+
+带签名清单的版本还可以使用图形化安装程序。
 
 - `installer\TableFiller-Setup.exe`：编译好的无控制台安装向导（由 `installer\build-setup.bat` 生成）。
 - `installer\Install.vbs`：未编译时双击启动同一向导，同样不显示命令框。
@@ -304,18 +306,18 @@ git push origin main
 
 ### 7.1 发布新版本（含完整性签名）
 
-安装程序只接受内置公钥对应的私钥签名的清单，因此发布必须走以下流程：
+安装程序只接受内置公钥对应的私钥签名的清单。以下命令用于发布支持安装向导的版本。
 
 ```powershell
 # 1. 提交要发布的代码（发布包来自 HEAD）
-git add . && git commit -m "release: v1.4.11" && git push origin main
+git add . && git commit -m "release: v1.4.12" && git push origin main
 
-# 2. 用私钥生成 app-1.4.11.zip + manifest-1.4.11.json + manifest-1.4.11.sig
+# 2. 用私钥生成 app-1.4.12.zip + manifest-1.4.12.json + manifest-1.4.12.sig
 $env:TABLEFILLER_SIGNING_KEY = 'D:\keys\tablefiller-signing.xml'
-pwsh -File installer\sign-release.ps1 -Version 1.4.11
+pwsh -File installer\sign-release.ps1 -Version 1.4.12
 
 # 3. 上传为 Release 资产（安装程序优先 releases/latest/download，失败回退到 v<版本> tag）
-gh release create v1.4.11 dist\app-1.4.11.zip dist\manifest-1.4.11.json dist\manifest-1.4.11.sig --title "v1.4.11" --notes "发布说明"
+gh release create v1.4.12 dist\app-1.4.12.zip dist\manifest-1.4.12.json dist\manifest-1.4.12.sig --title "v1.4.12" --notes "发布说明"
 ```
 
 资产名带版本号，避免 CDN / 镜像缓存把旧清单混进新版本；安装程序按自身版本号取对应文件，

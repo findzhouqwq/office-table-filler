@@ -2,37 +2,39 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGroupBox, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QPushButton, QScrollArea, QSpinBox, QSplitter,
-                               QTabWidget, QTableWidget, QTableWidgetItem,
+                               QTabWidget, QTableWidget,
                                QTextEdit, QVBoxLayout, QWidget)
 
 from ..core import templates
 from ..core.data_io import load_docx, load_pptx
-from ..core.errors import AppError
+from ..core.errors import AppError, raise_if_cancelled
 from ..core.filler import CrossFillRequest, fill_cross_files, merge_sources
 from ..core.models import MappingEntry
-from ..core.preview import build_cross_preview
-from ..core.utils import clean_text
+from ..core.preview import build_cross_preview, prepare_source_preview
 from .common import (format_report, pick_dir, pick_files, running_workers,
-                     show_error, start_worker, stop_workers, Worker)
+                     show_error, start_worker, stop_workers, task_bar, Worker)
 from .mapping_widgets import TargetTable
-from .preview_dialog import show_preview
+from .preview_dialog import populate_preview, show_preview
 from .template_bar import TemplateBar
 from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
-                    primary_button, run_bar)
+                    primary_button)
 
 SOURCE_EXTS = ["数据 / PDF 文件 (*.csv *.txt *.tsv *.json *.xlsx *.xlsm *.pdf)",
                "所有文件 (*.*)"]
 TARGET_EXTS = ["目标文件 (*.xlsx *.xlsm *.docx *.pptx)", "所有文件 (*.*)"]
 
 
-def describe_targets(paths: list[str]) -> str:
+def describe_targets(paths: list[str], should_stop=None) -> str:
     """Build the 「查看目标结构」 report (runs off the UI thread)."""
     lines: list[str] = []
     for path in paths:
+        raise_if_cancelled(should_stop)
         lower = path.lower()
         try:
             if lower.endswith((".docx", ".docm")):
@@ -58,6 +60,7 @@ def describe_targets(paths: list[str]) -> str:
                 lines.append(f"{path}\n  工作表：{', '.join(names)}")
         except Exception as exc:  # noqa: BLE001 - one bad file must not hide the rest
             lines.append(f"{path}\n  读取失败：{exc}")
+    raise_if_cancelled(should_stop)
     return "\n".join(lines)
 
 
@@ -227,7 +230,7 @@ class CrossTab(QWidget):
         self.run_btn = primary_button("开始跨文件填表")
         self.run_btn.clicked.connect(self._run)
         self.status_label = QLabel("添加源文件和目标文件，然后配置字段映射。")
-        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
+        root.addWidget(task_bar(self))
 
         self.report_card = CollapsibleCard("结构信息 / 执行报告", expanded=False)
         self.info_edit = QTextEdit()
@@ -310,43 +313,32 @@ class CrossTab(QWidget):
         header_row = max(1, self.src_header_spin.value())
         # Every selected source is merged (the old preview only showed the first
         # file, so the number of rows did not match what the run would write).
+        def load(should_stop=None):
+            table = merge_sources(paths, sheet, header_row, should_stop=should_stop)
+            return prepare_source_preview(table, all_records=False, should_stop=should_stop)
+
         worker = start_worker(
-            self,
-            lambda progress=None, should_stop=lambda: False: merge_sources(
-                paths, sheet, header_row, should_stop=should_stop),
-            on_done=lambda table: self._on_sources_loaded(sequence, table),
+            self, load,
+            on_done=lambda data: self._on_sources_loaded(sequence, data),
             on_fail=lambda message: self._on_sources_failed(sequence, message),
-            on_cancelled=lambda: None,
+            on_cancelled=self._on_cancelled,
             on_finished=self._on_load_finished,
         )
         if worker is None:
             self._pending_reload = True
             self.status_label.setText("正在处理上一个任务，完成后自动载入来源…")
 
-    def _on_sources_loaded(self, sequence: int, table) -> None:
+    def _on_sources_loaded(self, sequence: int, data) -> None:
         if sequence != self._load_seq:
             return
+        table, self.records, total = data
         self.headers = table.headers
-        self.records = table.as_records()
-        self._preview_rows = [list(row) for row in table.rows[:200]]
+        self._preview_rows = table.rows
         self._warnings = list(table.warnings)
-        self.preview_table.clear()
-        self.preview_table.setRowCount(0)
-        self.preview_table.setColumnCount(0)
-        if self.headers:
-            self.preview_table.setRowCount(len(self._preview_rows))
-            self.preview_table.setColumnCount(len(self.headers))
-            self.preview_table.setHorizontalHeaderLabels(self.headers)
-            self.preview_table.setUpdatesEnabled(False)
-            try:
-                for r, row in enumerate(self._preview_rows):
-                    for c, _head in enumerate(self.headers):
-                        value = row[c] if c < len(row) else ""
-                        self.preview_table.setItem(
-                            r, c, QTableWidgetItem(str(value)))
-            finally:
-                self.preview_table.setUpdatesEnabled(True)
-        status = f"源数据：{len(self.records)} 行 / {len(self.headers)} 列。"
+        populate_preview(self.preview_table, self._preview_rows, self.headers, total)
+        status = f"源数据：{total} 行 / {len(self.headers)} 列。"
+        if total > len(table.rows):
+            status += f"仅预览前 {len(table.rows)} 行。"
         if self._warnings:
             status += " 注意：" + self._warnings[0]
         self.status_label.setText(status)
@@ -371,8 +363,7 @@ class CrossTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在读取目标结构…")
         worker = start_worker(
-            self,
-            lambda progress=None, should_stop=lambda: False: describe_targets(paths),
+            self, partial(describe_targets, paths),
             on_done=self._on_inspect_done, on_fail=self._on_inspect_failed,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
@@ -435,9 +426,7 @@ class CrossTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在跨文件填表…")
         worker = start_worker(
-            self,
-            lambda progress=None, should_stop=lambda: False: fill_cross_files(
-                request, should_stop=should_stop),
+            self, partial(fill_cross_files, request),
             on_done=self._on_done, on_fail=self._on_fail,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:

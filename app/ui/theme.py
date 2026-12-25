@@ -793,7 +793,8 @@ class FileList(QListWidget):
         painter.end()
 
 
-def run_bar(status: QLabel, preview: QPushButton, run: QPushButton) -> QFrame:
+def run_bar(status: QLabel, preview: QPushButton, run: QPushButton,
+            cancel: QPushButton | None = None) -> QFrame:
     bar = QFrame()
     bar.setObjectName("RunBar")
     layout = QHBoxLayout(bar)
@@ -802,6 +803,8 @@ def run_bar(status: QLabel, preview: QPushButton, run: QPushButton) -> QFrame:
     status.setObjectName("StatusText")
     status.setWordWrap(True)
     layout.addWidget(status, 1)
+    if cancel is not None:
+        layout.addWidget(cancel)
     layout.addWidget(preview)
     layout.addWidget(run)
     return bar

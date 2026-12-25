@@ -95,7 +95,7 @@ Linux / CI（无显示器）下：
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-当前基线 **221 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
+当前基线 **251 个用例**（跳过数随环境变化）。OCR / Windows 相关用例在缺少对应依赖时自动跳过。
 
 ## 3. 架构
 
@@ -189,11 +189,9 @@ office-table-filler/
   按目标文件扩展名过滤映射（`models.KIND_EXTENSIONS`），互不兼容的目标自动跳过。
 
 - **批量语义**：
-  - `batch_by_row=True`：每个源记录生成一份目标文件（`template_001.docx` 等）。
-  - `batch_by_row=False`：所有记录写进同一个文件。
+  - Excel 在同一工作簿内按行写入。Word / PPT 在 `batch_by_row=True` 时按记录生成文件（`template_001.docx` 等），关闭时用第一条记录填写单元格和占位符。Word 整表映射始终使用全部源数据。
   - 输出重名（不同目录下同名目标）或目标目录已有同名文件时，会自动追加 `-2`、`-3`
-    后缀并在报告里提示，绝不静默覆盖；`overwrite=True` 只允许覆盖“本次运行之前
-    已存在”的文件，不会让同一次运行的输出互相覆盖。
+    后缀并在报告里提示。`overwrite=True` 允许原位填写，仍会避开其他模板、源文件和本次已生成的文件。
 
 - **重复表头**：`TableData.as_records()` 会把重复表头转成 `姓名`、`姓名_2`… 的
   唯一键，保留所有列的数据；按表头名映射时默认使用第一列，并在预览/报告里给出提示。

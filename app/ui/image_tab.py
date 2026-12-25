@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
@@ -10,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QTabWidget,
-                               QTableWidget, QTableWidgetItem, QTextEdit,
+                               QTableWidget, QTextEdit,
                                QVBoxLayout, QWidget)
 
 from ..core import ocr as ocr_module
@@ -19,14 +20,13 @@ from ..core.errors import AppError
 from ..core.filler import ImageFillRequest, preview_image
 from ..core.models import ExtractionRule, FieldMapping
 from ..core.preview import build_image_preview
-from ..core.utils import clean_text
 from .common import (format_report, pick_files, running_workers, save_file,
-                     show_error, start_worker, stop_workers, Worker)
+                     show_error, start_worker, stop_workers, task_bar, Worker)
 from .mapping_widgets import PlanTable, RuleTable
-from .preview_dialog import show_preview
+from .preview_dialog import populate_preview, show_preview
 from .template_bar import TemplateBar
 from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
-                    primary_button, run_bar)
+                    primary_button)
 
 IMAGE_EXTS = ["图片 / PDF (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.pdf)",
               "所有文件 (*.*)"]
@@ -235,7 +235,7 @@ class ImageTab(QWidget):
         self.run_btn = primary_button("开始批量填表")
         self.run_btn.clicked.connect(self._run)
         self.status_label = QLabel("添加图片或 PDF，并选择目标表格。")
-        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
+        root.addWidget(task_bar(self))
 
         self.report_card = CollapsibleCard("执行报告", expanded=False)
         self.report_edit = QTextEdit()
@@ -387,7 +387,7 @@ class ImageTab(QWidget):
         self.status_label.setText(f"正在识别 {path} …")
         self._preview_btn_busy(True)
         worker = start_worker(
-            self, lambda progress=None, should_stop=None: preview_image(path, None, engine_pref),
+            self, partial(preview_image, path, None, engine_pref),
             on_done=lambda data: self._on_preview(sequence, data),
             on_fail=lambda message: self._on_preview_failed(sequence, message),
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
@@ -414,23 +414,7 @@ class ImageTab(QWidget):
         show_error(self, "识别失败", message)
 
     def _render_preview(self, data: dict) -> None:
-        matrix = data.get("matrix") or []
-        self.preview_table.clear()
-        if not matrix:
-            self.preview_table.setRowCount(0)
-            self.preview_table.setColumnCount(0)
-            return
-        self.preview_table.setRowCount(len(matrix))
-        self.preview_table.setColumnCount(len(matrix[0]))
-        # Filling thousands of cells while repainting each insert is very slow
-        # with software rendering; paint once at the end instead.
-        self.preview_table.setUpdatesEnabled(False)
-        try:
-            for r, row in enumerate(matrix):
-                for c, value in enumerate(row):
-                    self.preview_table.setItem(r, c, QTableWidgetItem(clean_text(value)))
-        finally:
-            self.preview_table.setUpdatesEnabled(True)
+        populate_preview(self.preview_table, data.get("matrix") or [])
 
     def _on_fail(self, message: str) -> None:
         self.status_label.setText("识别失败。")
@@ -505,17 +489,12 @@ class ImageTab(QWidget):
         # A manual run satisfies a run queued from the preview dialog.
         self._pending_run = False
         self._pending_request = None
-        engine_pref = request.ocr_engine
         self._set_busy(True)
         self.status_label.setText("正在批量识别并填表…")
 
-        def job(progress=lambda *_: None, should_stop=lambda: False):
-            engine = ocr_module.get_ocr_engine(engine_pref)
-            from ..core.filler import fill_from_images
-            return fill_from_images(request, ocr_engine=engine,
-                                    should_stop=should_stop)
+        from ..core.filler import fill_from_images
 
-        worker = start_worker(self, job, on_done=self._on_done,
+        worker = start_worker(self, partial(fill_from_images, request), on_done=self._on_done,
                               on_fail=self._on_fail,
                               on_cancelled=self._on_cancelled,
                               on_finished=self._on_worker_finished)

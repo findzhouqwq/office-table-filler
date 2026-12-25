@@ -2,28 +2,30 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGroupBox,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QSpinBox, QSplitter, QTabWidget,
-                               QTableWidget, QTableWidgetItem, QTextEdit,
+                               QTableWidget, QTextEdit,
                                QVBoxLayout, QWidget)
 
 from ..core import templates
 from ..core.errors import AppError
 from ..core.filler import TextFillRequest, fill_from_text, merge_sources
-from ..core.mapping import auto_map_headers
+from ..core.mapping import auto_map_headers, target_for_header
 from ..core.models import FieldMapping
-from ..core.preview import build_text_preview
+from ..core.preview import build_text_preview, prepare_source_preview
 from ..core.utils import clean_text
 from .common import (format_report, pick_files, running_workers, save_file,
-                     show_error, start_worker, stop_workers, Worker)
+                     show_error, start_worker, stop_workers, task_bar, Worker)
 from .mapping_widgets import PlanTable
-from .preview_dialog import show_preview
+from .preview_dialog import populate_preview, show_preview
 from .template_bar import TemplateBar
 from .theme import (Card, CollapsibleCard, FileList, ghost_button, hint_label,
-                    primary_button, run_bar)
+                    primary_button)
 
 SOURCE_EXTS = ["数据 / PDF 文件 (*.csv *.txt *.tsv *.json *.xlsx *.xlsm *.pdf)",
                "所有文件 (*.*)"]
@@ -44,6 +46,7 @@ class TextTab(QWidget):
         self._pending_reload = False
         self._pending_request: TextFillRequest | None = None
         self._target_loading = False
+        self._target_headers: list[str] = []
         self._build()
 
     def _build(self) -> None:
@@ -209,7 +212,7 @@ class TextTab(QWidget):
         self.run_btn = primary_button("开始填表")
         self.run_btn.clicked.connect(self._run)
         self.status_label = QLabel("导入数据或粘贴文本，并选择目标表格。")
-        root.addWidget(run_bar(self.status_label, self.validate_btn, self.run_btn))
+        root.addWidget(task_bar(self))
 
         self.report_card = CollapsibleCard("执行报告", expanded=False)
         self.report_edit = QTextEdit()
@@ -235,6 +238,7 @@ class TextTab(QWidget):
         self._target_loading = True
         try:
             self.sheet_combo.clear()
+            self._target_headers = []
             self.target_header_edit.clear()
             eng = open_for_reading(path)
             sheets = eng.sheets()
@@ -243,14 +247,7 @@ class TextTab(QWidget):
             # Opening the workbook a second time synchronously made large
             # templates visibly freeze twice while selecting a target.
             if sheets:
-                sheet = sheets[0]
-                _, max_col = eng.dims(sheet)
-                header_row = max(1, self.header_spin.value())
-                row = eng.read_block(sheet, header_row, 1,
-                                     header_row, max_col)
-                headers = [value for value in (
-                    clean_text(cell) for cell in (row[0] if row else [])) if value]
-                self.target_header_edit.setPlainText("、".join(headers))
+                self._show_headers(eng.read_header(sheets[0], self.header_spin.value()))
         except Exception as exc:
             show_error(self, "无法读取表格", str(exc))
             return
@@ -258,6 +255,10 @@ class TextTab(QWidget):
             if eng is not None:
                 eng.close()
             self._target_loading = False
+
+    def _show_headers(self, row: list[object]) -> None:
+        self._target_headers = [clean_text(cell) for cell in row]
+        self.target_header_edit.setPlainText("、".join(filter(None, self._target_headers)))
 
     def _schedule_header_refresh(self, *_args) -> None:
         if self._target_loading or not self.target_edit.text().strip():
@@ -275,14 +276,9 @@ class TextTab(QWidget):
         eng = None
         try:
             eng = open_for_reading(path)
-            _, max_col = eng.dims(sheet)
-            header_row = max(1, self.header_spin.value())
-            row = eng.read_block(sheet, header_row, 1, header_row, max_col)
-            headers = [value for value in (
-                clean_text(cell) for cell in (row[0] if row else [])) if value]
-            self.target_header_edit.setPlainText("、".join(headers))
+            self._show_headers(eng.read_header(sheet, self.header_spin.value()))
         except Exception:  # noqa: BLE001 - headers are only a helper for mapping
-            self.target_header_edit.clear()
+            self._show_headers([])
         finally:
             if eng is not None:
                 eng.close()
@@ -348,13 +344,16 @@ class TextTab(QWidget):
         # whole import.  It now runs in the shared Worker and the result is
         # dropped if another import superseded it meanwhile.
         self.status_label.setText(f"正在读取 {len(paths)} 个来源文件…")
+
+        def load(should_stop=None):
+            table = merge_sources(paths, "", 1, should_stop=should_stop)
+            return prepare_source_preview(table, all_records=True, should_stop=should_stop)
+
         worker = start_worker(
-            self,
-            lambda progress=None, should_stop=lambda: False: merge_sources(
-                paths, "", 1, should_stop=should_stop),
-            on_done=lambda table: self._on_sources_loaded(sequence, table, len(paths)),
+            self, load,
+            on_done=lambda data: self._on_sources_loaded(sequence, data, len(paths)),
             on_fail=lambda message: self._on_sources_failed(sequence, message),
-            on_cancelled=lambda: None,
+            on_cancelled=self._on_cancelled,
             on_finished=self._on_load_finished,
         )
         if worker is None:
@@ -363,15 +362,17 @@ class TextTab(QWidget):
             self._pending_reload = True
             self.status_label.setText("正在处理上一个任务，完成后自动载入来源…")
 
-    def _on_sources_loaded(self, sequence: int, table, count: int) -> None:
+    def _on_sources_loaded(self, sequence: int, data, count: int) -> None:
         if sequence != self._load_seq:
             return
+        table, self.records, total = data
         self.headers = table.headers
-        self.records = table.as_records()
-        self._preview_rows = [list(row) for row in table.rows[:200]]
+        self._preview_rows = table.rows
         self._warnings = list(table.warnings)
-        status = (f"已载入 {count} 个文件，共 {len(self.records)} 行 / "
+        status = (f"已载入 {count} 个文件，共 {total} 行 / "
                   f"{len(self.headers)} 列。")
+        if total > len(table.rows):
+            status += f"仅预览前 {len(table.rows)} 行。"
         if self._warnings:
             status += " 注意：" + self._warnings[0]
         self.status_label.setText(status)
@@ -385,36 +386,26 @@ class TextTab(QWidget):
         show_error(self, "读取来源失败", message)
 
     def _render_preview(self) -> None:
-        self.preview_table.clear()
-        if not self.headers:
-            self.preview_table.setRowCount(0)
-            self.preview_table.setColumnCount(0)
-            return
-        rows = self._preview_rows[:200]
-        self.preview_table.setRowCount(len(rows))
-        self.preview_table.setColumnCount(len(self.headers))
-        self.preview_table.horizontalHeader().setVisible(True)
-        self.preview_table.setHorizontalHeaderLabels(self.headers)
-        self.preview_table.setUpdatesEnabled(False)
-        try:
-            for r, row in enumerate(rows):
-                for c, _head in enumerate(self.headers):
-                    value = row[c] if c < len(row) else ""
-                    self.preview_table.setItem(
-                        r, c, QTableWidgetItem(str(value)))
-        finally:
-            self.preview_table.setUpdatesEnabled(True)
+        populate_preview(self.preview_table, self._preview_rows, self.headers, len(self.records))
 
     def _auto_map(self) -> None:
-        target_headers = [h for h in clean_text(self.target_header_edit.toPlainText()).split("、") if h]
-        if not target_headers:
+        if self._header_timer.isActive():
+            self._header_timer.stop()
+            self._refresh_target_headers()
+        text = self.target_header_edit.toPlainText()
+        target_headers = self._target_headers
+        if text != "、".join(filter(None, target_headers)):
+            target_headers = [clean_text(h) for h in text.split("、")]
+        if not any(target_headers):
             show_error(self, "缺少目标表头", "请先读取目标表格。")
             return
-        pairs = auto_map_headers(self.headers, target_headers)
-        plan = [FieldMapping(target=target_headers[t], source=self.headers[s])
-                for s, t in pairs]
-        if not plan:
-            plan = [FieldMapping(target=h, source=h) for h in target_headers]
+        sources = self.headers
+        pairs = auto_map_headers(sources, target_headers)
+        if not pairs:
+            sources = target_headers
+            pairs = auto_map_headers(sources, target_headers)
+        plan = [FieldMapping(target=target_for_header(target_headers[t], t + 1),
+                             source=sources[s]) for s, t in pairs]
         self.plan_table.load(plan)
 
     def _build_request(self) -> TextFillRequest:
@@ -472,9 +463,7 @@ class TextTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在填表…")
         worker = start_worker(
-            self,
-            lambda progress=None, should_stop=lambda: False: fill_from_text(
-                request, should_stop=should_stop),
+            self, partial(fill_from_text, request),
             on_done=self._on_done, on_fail=self._on_fail,
             on_cancelled=self._on_cancelled, on_finished=self._on_worker_finished)
         if worker is None:
@@ -615,7 +604,7 @@ class TextTab(QWidget):
         try:
             self.target_edit.clear()
             self.sheet_combo.clear()
-            self.target_header_edit.clear()
+            self._show_headers([])
         finally:
             self._target_loading = False
 

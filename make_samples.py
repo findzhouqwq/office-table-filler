@@ -121,12 +121,13 @@ def make_table_image() -> str:
     pil_font = None
     if os.path.exists(font_path):
         try:
-            pil_font = ImageFont.truetype(font_path, 30)
+            # Keep ten-character dates inside the 175px cell, clear of the grid.
+            pil_font = ImageFont.truetype(font_path, 24)
         except Exception:
             pil_font = None
     for r, row in enumerate(labels):
         for c, text in enumerate(row):
-            draw.text((c * cell_w + 14, r * cell_h + 8), text,
+            draw.text((c * cell_w + 14, r * cell_h + 16), text,
                       fill=(0, 0, 0), font=pil_font)
     pil.save(path)
     return path

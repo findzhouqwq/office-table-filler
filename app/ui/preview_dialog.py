@@ -8,8 +8,33 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
                                QLabel, QTableWidget, QTableWidgetItem,
                                QTextEdit, QVBoxLayout, QWidget)
 
-from ..core.preview import PreviewResult
+from ..core.preview import PreviewResult, preview_row_limit
 from .theme import Card, set_role
+
+
+def populate_preview(table: QTableWidget, rows: list, headers: list[str] | None = None,
+                     total_rows: int | None = None) -> None:
+    """Fill a read-only sample without creating items for empty cells."""
+    width = len(headers) if headers is not None else max(map(len, rows), default=0)
+    count = min(len(rows), preview_row_limit(width))
+    total = len(rows) if total_rows is None else total_rows
+    updates = table.updatesEnabled()
+    table.setUpdatesEnabled(False)
+    try:
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.clear()
+        table.setRowCount(0)
+        table.setColumnCount(width)
+        if headers:
+            table.setHorizontalHeaderLabels(headers)
+        table.setRowCount(count)
+        for r, row in enumerate(rows[:count]):
+            for c, value in enumerate(row):
+                if value is not None and value != "":
+                    table.setItem(r, c, QTableWidgetItem(str(value)))
+        table.setToolTip(f"共 {total} 行，仅显示前 {count} 行" if total > count else "")
+    finally:
+        table.setUpdatesEnabled(updates)
 
 
 class PreviewDialog(QDialog):
@@ -43,24 +68,11 @@ class PreviewDialog(QDialog):
         layout.addWidget(issues)
 
         table = QTableWidget(0, 0)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setAlternatingRowColors(True)
         table.setShowGrid(False)
         table.verticalHeader().setVisible(False)
-        if self.result.headers:
-            table.setColumnCount(len(self.result.headers))
-            table.setHorizontalHeaderLabels(self.result.headers)
-        table.setRowCount(len(self.result.rows))
-        table.setUpdatesEnabled(False)
-        try:
-            for r, row in enumerate(self.result.rows):
-                for c, value in enumerate(row):
-                    table.setItem(r, c, QTableWidgetItem(str(value)))
-        finally:
-            table.setUpdatesEnabled(True)
-        if self.result.truncated:
-            table.setToolTip(f"仅显示前 {len(self.result.rows)} 行")
+        populate_preview(table, self.result.rows, self.result.headers, self.result.total_rows)
         layout.addWidget(table, 1)
 
         buttons = QDialogButtonBox()

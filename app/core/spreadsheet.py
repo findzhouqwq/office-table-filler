@@ -23,6 +23,7 @@ from .utils import clean_text, norm_header
 
 try:  # pragma: no cover - import guard
     from openpyxl import load_workbook
+    from openpyxl.cell.cell import MergedCell
     from openpyxl.utils import get_column_letter, column_index_from_string
     from openpyxl.utils.cell import range_boundaries
     from openpyxl.worksheet.worksheet import Worksheet
@@ -132,6 +133,11 @@ class SpreadsheetEngine:
     def header_map(self, sheet: str, row: int = 1) -> dict[str, str]:
         raise NotImplementedError
 
+    def read_header(self, sheet: str, row: int = 1) -> list[object]:
+        _, _, _, last_column = self.used_range(sheet)
+        block = self.read_block(sheet, row, 1, row, last_column)
+        return block[0] if block else []
+
     def read_block(self, sheet: str, min_row: int, min_col: int,
                    max_row: int, max_col: int) -> list[list[object]]:
         """Read a rectangle in one go, row by row.
@@ -220,7 +226,10 @@ def _dimension_bounds(ws) -> tuple[int, int, int, int] | None:
     ``<dimension>`` element, so fall back to openpyxl's own calculation.
     """
     try:
-        dimension = ws.calculate_dimension()
+        if ws.max_row is None or ws.max_column is None:
+            dimension = ws.calculate_dimension(force=True)
+        else:
+            dimension = ws.calculate_dimension()
     except Exception:  # noqa: BLE001 - a malformed sheet must not break reading
         return None
     if not dimension or ":" not in dimension:
@@ -238,11 +247,11 @@ def _validate_coord(coord: str) -> None:
         raise FillError(f"非法单元格地址：{coord}")
     if column_index_from_string(match.group(1).upper()) > _MAX_COLUMN:
         raise FillError(f"单元格地址超出 Excel 列范围：{coord}")
-    if int(match.group(2)) > _MAX_ROW:
+    if not 1 <= int(match.group(2)) <= _MAX_ROW:
         raise FillError(f"单元格地址超出 Excel 行范围：{coord}")
 
 
-def _clean_cell_text(value: object) -> object:
+def clean_cell_text(value: object) -> object:
     """Strip XML control characters and reject over-long cell text."""
     if not isinstance(value, str):
         return value
@@ -254,6 +263,15 @@ def _clean_cell_text(value: object) -> object:
     return text
 
 
+def column_map(headers: Iterable[object]) -> dict[str, str]:
+    """Map each nonblank header to its first physical column."""
+    mapping: dict[str, str] = {}
+    for col, value in enumerate(headers, start=1):
+        if value is not None and str(value).strip():
+            mapping.setdefault(norm_header(value), get_column_letter(col))
+    return mapping
+
+
 def _set_cell_value(cell, value: object) -> None:
     """Assign *value* without letting untrusted text become a live formula.
 
@@ -261,7 +279,9 @@ def _set_cell_value(cell, value: object) -> None:
     ``=HYPERLINK(...)``).  openpyxl treats such strings as formulas, which is a
     spreadsheet-injection risk, so force them to be plain text.
     """
-    value = _clean_cell_text(value)
+    if isinstance(cell, MergedCell):
+        raise FillError(f"{cell.coordinate} 位于合并单元格内，请改用合并区域左上角。")
+    value = clean_cell_text(value)
     cell.value = value
     if isinstance(value, str) and value.startswith("="):
         cell.data_type = "s"
@@ -269,7 +289,7 @@ def _set_cell_value(cell, value: object) -> None:
 
 def _set_com_value(cell, value: object) -> None:
     """COM counterpart of :func:`_set_cell_value`."""
-    value = _clean_cell_text(value)
+    value = clean_cell_text(value)
     if isinstance(value, str) and value.startswith("="):
         cell.NumberFormat = "@"
     cell.Value = value
@@ -299,6 +319,7 @@ class OpenpyxlEngine(SpreadsheetEngine):
         """
         if not os.path.exists(path):
             raise EngineError(f"文件不存在：{path}")
+        self.close()
         self.path = os.path.abspath(path)
         self._read_only = bool(read_only)
         # ``keep_vba`` is only meaningful when the workbook is saved again, and
@@ -319,8 +340,15 @@ class OpenpyxlEngine(SpreadsheetEngine):
 
     def close(self) -> None:
         if self._wb is not None:
-            self._wb.close()
+            workbook = self._wb
             self._wb = None
+            try:
+                workbook.close()
+            finally:
+                # Workbook.close only closes the read-only input archive.
+                # keep_vba owns a second ZipFile backed by a BytesIO.
+                if workbook.vba_archive is not None:
+                    workbook.vba_archive.close()
 
     def _require_writable(self) -> None:
         if self._read_only:
@@ -383,7 +411,9 @@ class OpenpyxlEngine(SpreadsheetEngine):
 
     def cell_exists(self, sheet: str, coord: str) -> bool:
         ws = self._ws(sheet)
-        if not _COORD_RE.match(coord or ""):
+        try:
+            _validate_coord(coord)
+        except FillError:
             return False
         value = ws[coord].value
         return value is not None and str(value).strip() != ""
@@ -398,23 +428,40 @@ class OpenpyxlEngine(SpreadsheetEngine):
             min_col=max(1, int(min_col)), max_col=int(max_col),
             values_only=True)]
 
+    def read_header(self, sheet: str, row: int = 1) -> list[object]:
+        """Read one header, keeping internal gaps and ignoring stale dimensions."""
+        if not 1 <= row <= _MAX_ROW:
+            raise FillError(f"表头行超出 Excel 范围：{row}")
+        ws = self._ws(sheet)
+        if self._read_only:
+            # Some exporters report A1 even for wide tables. An explicit
+            # one-row bound also avoids scanning the whole file for dims().
+            block = self.read_block(sheet, row, 1, row, _MAX_COLUMN)
+            values = block[0] if block else []
+        else:
+            # Reading blank cells via ws.cell() creates them in the template.
+            values = []
+            for col in range(1, ws.max_column + 1):
+                cell = ws._cells.get((row, col))
+                values.append(cell.value if cell is not None else None)
+        while values and values[-1] in (None, ""):
+            values.pop()
+        return values
+
     def header_map(self, sheet: str, row: int = 1) -> dict[str, str]:
-        # Read the header row in one bulk call: ``ws.cell(...)`` per column
-        # re-parses the coordinate each time and is unavailable on a
-        # read-only worksheet.
-        _, max_column = self.dims(sheet)
-        header_row = self.read_block(sheet, row, 1, row, max_column)
-        mapping: dict[str, str] = {}
-        for col, value in enumerate(header_row[0] if header_row else [], start=1):
-            if value is None or str(value).strip() == "":
-                continue
-            # First occurrence wins, matching ``_normalised_fields`` and the COM
-            # engine: a duplicate header is ambiguous, and silently jumping to
-            # the last column makes the written data impossible to predict.
-            mapping.setdefault(norm_header(value), get_column_letter(col))
-        return mapping
+        return column_map(self.read_header(sheet, row))
 
     # -- writing -----------------------------------------------------------
+    def clear_sheet(self, sheet: str) -> None:
+        """Clear cell data and merges while keeping sheet settings and widths."""
+        self._require_writable()
+        ws = self._ws(sheet)
+        # delete_rows walks the entire rectangular extent (even XFD1048576
+        # when only two cells exist). Reset the populated store in one pass.
+        ws.merged_cells.ranges.clear()
+        ws._cells.clear()
+        ws._current_row = 0
+
     def write_value(self, sheet: str, coord: str, value: object) -> None:
         self._require_writable()
         ws = self._ws(sheet)
@@ -705,7 +752,7 @@ def get_spreadsheet_engine(prefer: str = "auto") -> SpreadsheetEngine:
         raise EngineError(f"直接读写引擎不可用：{exc}") from exc
 
 
-def open_for_reading(path: str) -> SpreadsheetEngine:
+def open_for_reading(path: str) -> OpenpyxlEngine:
     """Open *path* for inspection only, using the fastest available path.
 
     Source tables are never written back, so this uses openpyxl's streaming

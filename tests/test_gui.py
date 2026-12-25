@@ -472,6 +472,97 @@ class UiInteractionRegressionTests(_CleanQtTestCase):
         cls.app = QApplication.instance() or QApplication(sys.argv)
 
     # -- text tab ----------------------------------------------------------
+    def test_text_auto_map_keeps_physical_columns_for_short_headers(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from openpyxl import Workbook
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "target.xlsx"
+            wb = Workbook()
+            wb.active.append(["姓名", None, "ID", "ID", "区、县"])
+            wb.save(path)
+            wb.close()
+            tab = TextTab()
+            tab._load_target(str(path))
+            tab.headers = ["姓名", "ID", "区、县"]
+            tab._auto_map()
+            plan = tab.plan_table.to_plan()
+            self.assertEqual([(entry.source, entry.target) for entry in plan],
+                             [("姓名", "姓名"), ("ID", "C"), ("区、县", "区、县")])
+            tab.close()
+
+    def test_cancel_button_stops_fill_and_restores_controls(self):
+        from unittest.mock import patch
+        from app.core.errors import CancelledError
+        from app.ui.text_tab import TextTab
+
+        def fill(request, should_stop, progress):
+            progress("已开始写入")
+            deadline = time.monotonic() + 5
+            while not should_stop() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise CancelledError()
+
+        tab = TextTab()
+        tab.records = [{"姓名": "李四"}]
+        tab.target_edit.setText("target.xlsx")
+        try:
+            self.assertTrue(tab.cancel_btn.isHidden())
+            with patch("app.ui.text_tab.fill_from_text", fill):
+                tab._run()
+                self.assertTrue(wait_until(lambda: tab.status_label.text() == "已开始写入"))
+                self.assertFalse(tab.cancel_btn.isHidden())
+                self.assertFalse(tab.run_btn.isEnabled())
+                tab.cancel_btn.click()
+                self.assertTrue(tab.worker.cancel_requested)
+                self.assertTrue(wait_for_worker(tab))
+                self.assertIn("已取消", tab.status_label.text())
+                self.assertTrue(tab.run_btn.isEnabled())
+                self.assertTrue(tab.cancel_btn.isHidden())
+        finally:
+            tab.on_before_close()
+            tab.close()
+
+    def test_source_tables_show_unique_fields_and_limit_only_preview_rows(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtWidgets import QAbstractItemView
+        from app.ui.cross_tab import CrossTab
+        from app.ui.text_tab import TextTab
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "source.csv"
+            path.write_text("姓名,姓名\n" + "甲,乙\n" * 250, encoding="utf-8")
+            for tab in (TextTab(), CrossTab()):
+                tab.source_list.addItem(str(path))
+                tab._load_sources()
+                self.assertTrue(wait_for_worker(tab))
+                self.assertEqual(tab.preview_table.rowCount(), 200)
+                self.assertEqual(tab.preview_table.horizontalHeaderItem(1).text(), "姓名_2")
+                self.assertEqual(tab.preview_table.editTriggers(), QAbstractItemView.NoEditTriggers)
+                self.assertIn("250", tab.status_label.text())
+                if isinstance(tab, TextTab):
+                    self.assertEqual(len(tab._build_request().records), 250)
+                else:
+                    self.assertEqual(len(tab.records), 200)
+                tab.close()
+
+    def test_side_panel_deletion_cancels_pending_relayout(self):
+        from PySide6.QtCore import QEvent
+        from unittest.mock import patch
+        from app.ui.side_panel import SidePanel
+
+        panel = SidePanel()
+        panel._schedule_relayout()
+        self.assertTrue(panel._relayout_timer.isActive())
+        with patch.object(sys, "excepthook") as exceptions:
+            panel.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QApplication.processEvents()
+            exceptions.assert_not_called()
+
     def test_text_tab_queues_a_second_source_load(self):
         """Adding files while a load runs must still be applied afterwards."""
         from pathlib import Path

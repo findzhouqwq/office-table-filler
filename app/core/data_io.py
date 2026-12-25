@@ -6,18 +6,16 @@ Everything here is read-only; writing is handled by the engines.
 from __future__ import annotations
 
 import csv
-import io
 import json
 import os
 import re
 from dataclasses import dataclass, field
 
 from . import pdf_io
-from .errors import DataError
+from .errors import DataError, raise_if_cancelled
 from .mapping import parse_labeled_lines
 from .spreadsheet import get_spreadsheet_engine, open_for_reading
-from .utils import (clean_text, detect_delimiter, norm_header, read_text_file,
-                    split_lines)
+from .utils import clean_text, detect_delimiter, norm_header, text_encodings
 
 
 # ---------------------------------------------------------------------------
@@ -57,18 +55,20 @@ class TableData:
         """
         keys: list[str] = []
         used: set[str] = set()
+        next_suffix: dict[str, int] = {}
         for index, head in enumerate(self.headers, start=1):
             base = str(head).strip() or f"列{index}"
             key = base
-            suffix = 2
+            suffix = next_suffix.get(base, 2)
             while key in used:
                 key = f"{base}_{suffix}"
                 suffix += 1
+            next_suffix[base] = suffix
             used.add(key)
             keys.append(key)
         return keys
 
-    def as_records(self) -> list[dict]:
+    def as_records(self, should_stop=None) -> list[dict]:
         keys = self.record_keys()
         duplicated = self.duplicate_headers()
         if duplicated:
@@ -79,10 +79,12 @@ class TableData:
             if message not in self.warnings:
                 self.warnings.append(message)
         records: list[dict] = []
-        for row in self.rows:
-            record = {}
-            for i, key in enumerate(keys):
-                record[key] = row[i] if i < len(row) else ""
+        for index, row in enumerate(self.rows):
+            if index % 500 == 0:
+                raise_if_cancelled(should_stop)
+            record = dict(zip(keys, row))
+            for key in keys[len(row):]:
+                record[key] = ""
             records.append(record)
         return records
 
@@ -99,10 +101,9 @@ def _pad_ragged_table(headers: list[str], rows: list[list[object]],
     clearly named columns for those positions instead and expose short rows as
     empty strings so all downstream code sees a rectangular table.
     """
-    headers = list(headers)
-    rows = [list(row) for row in rows]
+    # Loaders own these lists. Pad them in place without duplicating all rows.
     original_width = len(headers)
-    width = max([original_width] + [len(row) for row in rows])
+    width = max(original_width, max(map(len, rows), default=0))
     used = set(headers)
     while len(headers) < width:
         index = len(headers) + 1
@@ -127,48 +128,72 @@ def _pad_ragged_table(headers: list[str], rows: list[list[object]],
 # ---------------------------------------------------------------------------
 
 def load_delimited(path: str, encoding: str | None = None, delimiter: str | None = None,
-                   header_row: int = 1) -> TableData:
-    text = read_text_file(path, encoding)
-    if not text.strip():
-        raise DataError(f"文件为空：{path}")
-    delim = delimiter or detect_delimiter(text)
-    # Hand the whole text to csv.reader: splitting on newlines first would cut
-    # quoted cells that legitimately contain line breaks in two.
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-    rows = [r for r in rows if any(str(c).strip() for c in r)]
-    if not rows:
-        raise DataError(f"文件没有可用的数据行：{path}")
-    if header_row <= 1:
-        headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[0])]
-        data = rows[1:]
-    else:
-        if header_row > len(rows):
+                   header_row: int = 1, should_stop=None) -> TableData:
+    """Stream logical CSV records, retaining embedded line breaks."""
+    header_row = max(1, header_row)
+    for enc in text_encodings(path, encoding):
+        try:
+            with open(path, "r", encoding=enc) as fh:
+                delim = delimiter
+                if not delim:
+                    delim = detect_delimiter(fh.read(65536), header_row)
+                    fh.seek(0)
+                headers = []
+                rows = []
+                logical_row = 0
+                for index, row in enumerate(csv.reader(fh, delimiter=delim)):
+                    if index % 500 == 0:
+                        raise_if_cancelled(should_stop)
+                    if not any(map(str.strip, row)):
+                        continue
+                    logical_row += 1
+                    if logical_row == header_row:
+                        headers = [clean_text(cell) or f"列{i}"
+                                   for i, cell in enumerate(row, start=1)]
+                    elif logical_row > header_row:
+                        rows.append(row)
+        except UnicodeError:
+            continue
+        except (csv.Error, OSError, LookupError, TypeError) as exc:
+            raise DataError(f"无法读取分隔文本 {os.path.basename(path)}：{exc}") from exc
+        if not logical_row:
+            raise DataError(f"文件没有可用的数据行：{path}")
+        if not headers:
             raise DataError(f"表头行 {header_row} 超出文件范围：{path}")
-        headers = [clean_text(c) or f"列{i + 1}" for i, c in enumerate(rows[header_row - 1])]
-        data = rows[header_row:]
-    return _pad_ragged_table(headers, [list(r) for r in data], path)
+        return _pad_ragged_table(headers, rows, path)
+    raise DataError(f"无法识别文件编码：{path}")
 
 
-def load_json_table(path: str) -> TableData:
+def load_json_table(path: str, should_stop=None) -> TableData:
+    raise_if_cancelled(should_stop)
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise DataError(f"JSON 解析失败：{exc}") from exc
     except OSError as exc:
         raise DataError(f"无法读取 JSON 文件：{exc}") from exc
     if isinstance(data, dict):
         # {"headers": [...], "rows": [[...]]} or {"name": "value", ...}
         if "rows" in data:
-            raw_rows = data.get("rows") or []
-            headers = [str(h) for h in data.get("headers", [])]
-            for item in raw_rows:
+            raw_rows = data["rows"]
+            raw_headers = data.get("headers", [])
+            if not isinstance(raw_rows, list) or not isinstance(raw_headers, list):
+                raise DataError("JSON 中的 headers 和 rows 必须是数组。")
+            headers = [str(h) for h in raw_headers]
+            known = set(headers)
+            for index, item in enumerate(raw_rows):
+                if index % 500 == 0:
+                    raise_if_cancelled(should_stop)
                 if isinstance(item, dict):
                     for key in item:
-                        if str(key) not in headers:
-                            headers.append(str(key))
+                        if key not in known:
+                            known.add(key)
+                            headers.append(key)
             rows: list[list[object]] = []
-            for item in raw_rows:
+            for index, item in enumerate(raw_rows):
+                if index % 500 == 0:
+                    raise_if_cancelled(should_stop)
                 if isinstance(item, dict):
                     rows.append([item.get(head, "") for head in headers])
                 elif isinstance(item, (list, tuple)):
@@ -185,12 +210,12 @@ def load_json_table(path: str) -> TableData:
     if not isinstance(data, list) or not data:
         raise DataError("JSON 顶层应为数组或带 rows 的对象。")
     if all(isinstance(item, dict) for item in data):
-        headers: list[str] = []
-        for item in data:
-            for key in item:
-                if key not in headers:
-                    headers.append(str(key))
-        rows = [[item.get(h, "") for h in headers] for item in data]
+        headers = list(dict.fromkeys(key for item in data for key in item))
+        rows = []
+        for index, item in enumerate(data):
+            if index % 500 == 0:
+                raise_if_cancelled(should_stop)
+            rows.append([item.get(h, "") for h in headers])
         return TableData(headers, rows, path)
     rows = [item if isinstance(item, list) else [item] for item in data]
     width = max(len(r) for r in rows)
@@ -202,10 +227,12 @@ def load_json_table(path: str) -> TableData:
 # ---------------------------------------------------------------------------
 
 def load_spreadsheet(path: str, sheet: str = "", header_row: int = 1,
-                     engine: str = "direct") -> TableData:
+                     engine: str = "direct", should_stop=None) -> TableData:
     # Reading never needs a live Office instance; the direct engine avoids
     # launching Excel/WPS just to inspect a workbook.  It also opens read-only,
     # which streams the sheet instead of building a Cell object per coordinate.
+    raise_if_cancelled(should_stop)
+    grid = None
     if engine == "direct":
         eng = open_for_reading(path)
     else:
@@ -217,25 +244,49 @@ def load_spreadsheet(path: str, sheet: str = "", header_row: int = 1,
         if target not in names:
             raise DataError(f"找不到工作表：{target}")
         header_row = max(1, int(header_row or 1))
-        max_row, max_col = eng.dims(target)
-        if max_col <= 0:
+        if engine == "direct":
+            # Exports may omit <dimension>, report only A1, or count a
+            # formatted region extending to the last row. Let openpyxl infer
+            # each row's actual width and stream sparse gaps as empty tuples.
+            ws = eng.worksheet(target)
+            ws.reset_dimensions()
+            grid = ws.iter_rows(min_row=header_row, values_only=True)
+        else:
+            max_row, max_col = eng.dims(target)
+            grid = iter(eng.read_block(target, header_row, 1, max_row, max_col))
+        header_cells = next(grid, None)
+        if header_cells is None:
+            if header_row > 1:
+                raise DataError(f"表头行 {header_row} 超出工作表范围：{target}")
             return TableData([], [], path)
-        # Read the header and body in a single bulk call.  The previous
-        # per-cell ``cell_value`` loop re-resolved the worksheet and parsed a
-        # coordinate string for every cell, which dominates load time for large
-        # sheets on low-end machines.
-        end_row = max(max_row, header_row)
-        grid = eng.read_block(target, header_row, 1, end_row, max_col)
-        header_cells = grid[0] if grid else []
-        headers = [clean_text(value) or f"列{c}"
-                   for c, value in enumerate(header_cells, start=1)]
-        rows: list[list[object]] = []
-        for row in grid[1:]:
-            if all(v is None or str(v).strip() == "" for v in row):
-                continue
-            rows.append(row)
+        headers = [clean_text(value) for value in header_cells]
+        while headers and not headers[-1]:
+            headers.pop()
+        headers = [head or f"列{c}" for c, head in enumerate(headers, start=1)]
+        rows = []
+        for index, row in enumerate(grid):
+            if index % 500 == 0:
+                raise_if_cancelled(should_stop)
+            if row and any(value is not None and str(value).strip() for value in row):
+                # A style on XFD in one row must not expand every other row
+                # to 16,384 cells. Keep blanks between actual values.
+                values = list(row)
+                while values and values[-1] is None:
+                    values.pop()
+                rows.append(values)
+        # Missing cells in Excel are None, including those beyond the last
+        # explicit cell of a short row. Preserve that contract for callers.
+        width = max(len(headers), max(map(len, rows), default=0))
+        headers.extend(f"列{col}" for col in range(len(headers) + 1, width + 1))
+        for index, row in enumerate(rows):
+            if index % 500 == 0:
+                raise_if_cancelled(should_stop)
+            if len(row) < width:
+                row.extend([None] * (width - len(row)))
         return TableData(headers, rows, path)
     finally:
+        if engine == "direct" and grid is not None:
+            grid.close()
         eng.close()
 
 
@@ -244,31 +295,31 @@ def load_spreadsheet(path: str, sheet: str = "", header_row: int = 1,
 # ---------------------------------------------------------------------------
 
 def load_table(path: str, sheet: str = "", header_row: int = 1,
-               encoding: str | None = None) -> TableData:
+               encoding: str | None = None, should_stop=None) -> TableData:
     if not os.path.exists(path):
         raise DataError(f"文件不存在：{path}")
     lower = path.lower()
     if lower.endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
-        return load_spreadsheet(path, sheet=sheet, header_row=header_row)
-    if lower.endswith(".csv"):
-        return load_delimited(path, encoding=encoding, header_row=header_row)
-    if lower.endswith((".tsv", ".txt")):
-        return load_delimited(path, encoding=encoding, header_row=header_row)
+        return load_spreadsheet(path, sheet=sheet, header_row=header_row,
+                                should_stop=should_stop)
+    if lower.endswith((".csv", ".tsv", ".txt")):
+        return load_delimited(path, encoding=encoding, header_row=header_row,
+                              should_stop=should_stop)
     if lower.endswith(".json"):
-        return load_json_table(path)
+        return load_json_table(path, should_stop=should_stop)
     if lower.endswith(".pdf"):
-        return load_pdf_table(path)
+        return load_pdf_table(path, should_stop=should_stop)
     raise DataError(f"不支持的源文件类型：{os.path.basename(path)}")
 
 
-def load_pdf_table(path: str) -> TableData:
+def load_pdf_table(path: str, should_stop=None) -> TableData:
     """Read a text-based PDF as a table.
 
     Paragraphs containing ``label: value`` pairs become columns; otherwise the
     whole document is exposed as a single ``内容`` column.  Scanned PDFs have no
     text layer and must go through the image/OCR tab instead.
     """
-    text = pdf_io.extract_pdf_text(path)
+    text = pdf_io.extract_pdf_text(path, should_stop=should_stop)
     if not text.strip():
         raise DataError(
             "PDF 中没有可提取的文字（可能是扫描件）。"

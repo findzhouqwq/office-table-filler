@@ -276,6 +276,10 @@ class SidePanel(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setWindowTitle("填表助手")
 
+        # Coalesce row edits and discard pending work with the panel.
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.timeout.connect(self._relayout_rows)
         self._build()
 
         self._anim = QPropertyAnimation(self, b"geometry", self)
@@ -980,7 +984,7 @@ class SidePanel(QWidget):
         self._schedule_relayout()
 
     def _schedule_relayout(self) -> None:
-        QTimer.singleShot(0, self._relayout_rows)
+        self._relayout_timer.start(0)
 
     def _relayout_rows(self) -> None:
         """Recompute the scroll body's height after rows are added/removed.

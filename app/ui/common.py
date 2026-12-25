@@ -170,6 +170,22 @@ def running_workers(owner) -> list[Worker]:
     return [worker for worker in workers if _is_running(worker)]
 
 
+def task_bar(owner: QWidget):
+    """Show a non-blocking cancel action only while a tab has a job."""
+    from .theme import ghost_button, run_bar
+
+    def cancel() -> None:
+        for worker in running_workers(owner):
+            worker.request_cancel()
+            owner.cancel_btn.setEnabled(False)
+            owner.status_label.setText("正在取消，请等待当前步骤结束…")
+
+    owner.cancel_btn = ghost_button("取消任务")
+    owner.cancel_btn.hide()
+    owner.cancel_btn.clicked.connect(cancel)
+    return run_bar(owner.status_label, owner.validate_btn, owner.run_btn, owner.cancel_btn)
+
+
 def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
                  on_finished=None) -> Worker | None:
     """Start *func* in a tracked worker, or return ``None`` when one is busy.
@@ -182,6 +198,16 @@ def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
     worker = Worker(func)
     workers = _workers_of(owner)
     workers.append(worker)
+    cancel_btn = getattr(owner, "cancel_btn", None)
+    if cancel_btn is not None:
+        cancel_btn.setEnabled(True)
+        cancel_btn.show()
+        worker.progress.connect(owner.status_label.setText)
+
+    def _finished() -> None:
+        if cancel_btn is not None and getattr(owner, "worker", None) is worker:
+            cancel_btn.hide()
+        _cleanup()
 
     def _cleanup() -> None:
         # ``finished`` is emitted just before the OS thread fully exits, so
@@ -201,7 +227,7 @@ def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
         # shutdown on some PySide6 builds.  The thread is finished and all
         # result signals have already been delivered, so break that cycle now.
         try:
-            worker.finished.disconnect(_cleanup)
+            worker.finished.disconnect(_finished)
         except (RuntimeError, TypeError):
             pass
         # Let Qt delete the thread object through its event loop instead of
@@ -209,7 +235,7 @@ def start_worker(owner, func, on_done=None, on_fail=None, on_cancelled=None,
         # QObject being deleted directly).
         worker.deleteLater()
 
-    worker.finished.connect(_cleanup)
+    worker.finished.connect(_finished)
     if on_done is not None:
         worker.finished_ok.connect(on_done)
     if on_fail is not None:

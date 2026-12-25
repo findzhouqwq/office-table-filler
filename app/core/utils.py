@@ -26,6 +26,8 @@ def clean_text(value: object) -> str:
     text = unicodedata.normalize("NFKC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _WS_RE.sub(" ", text)
+    if "\n" not in text:
+        return text.strip()
     text = "\n".join(line.strip() for line in text.split("\n"))
     return text.strip()
 
@@ -139,39 +141,47 @@ def apply_transform(value: object, transform: str = "text") -> str:
 # File / encoding helpers
 # ---------------------------------------------------------------------------
 
-_ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "big5", "cp1252", "latin-1")
+def text_encodings(path: str, encoding: str | None = None) -> tuple[str, ...]:
+    """Include Excel's UTF-16 Unicode text export when a BOM is present."""
+    if encoding:
+        return (encoding,)
+    try:
+        with open(path, "rb") as fh:
+            prefix = fh.read(4)
+    except OSError as exc:
+        raise DataError(f"无法读取文件：{exc}") from exc
+    if prefix.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return ("utf-32",)
+    if prefix.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ("utf-16",)
+    return ("utf-8-sig", "gb18030", "big5", "cp1252", "latin-1")
 
 
 def read_text_file(path: str, encoding: str | None = None) -> str:
     """Read a text file, tolerating the encodings common on Chinese Windows."""
-    if encoding:
-        try:
-            with open(path, "r", encoding=encoding) as fh:
-                return fh.read()
-        except UnicodeDecodeError as exc:  # pragma: no cover - user provided encoding
-            raise DataError(f"无法用 {encoding} 读取文件：{exc}") from exc
-    for enc in _ENCODINGS:
+    for enc in text_encodings(path, encoding):
         try:
             with open(path, "r", encoding=enc) as fh:
                 return fh.read()
         except UnicodeDecodeError:
             continue
-        except OSError as exc:
+        except (OSError, LookupError) as exc:
             raise DataError(f"无法读取文件：{exc}") from exc
     raise DataError(f"无法识别文件编码：{path}")
 
 
-def detect_delimiter(sample: str) -> str:
-    """Guess the delimiter of a delimited text sample."""
-    first_line = sample.splitlines()[0] if sample.splitlines() else ""
-    candidates = {
-        "\t": first_line.count("\t"),
-        ";": first_line.count(";"),
-        "|": first_line.count("|"),
-        ",": first_line.count(","),
-    }
-    best = max(candidates, key=candidates.get)
-    return best if candidates[best] > 0 else ","
+def detect_delimiter(sample: str, header_row: int = 1) -> str:
+    """Count separators outside quoted cells in the selected header."""
+    unquoted = re.sub(r'"(?:[^"]|"")*"', "x", sample)
+    header = ""
+    for line in unquoted.splitlines():
+        if line.strip():
+            header = line
+            header_row -= 1
+            if header_row <= 0:
+                break
+    best = max(("\t", ";", "|", ","), key=header.count)
+    return best if best in header else ","
 
 
 def safe_filename(name: str, fallback: str = "output") -> str:

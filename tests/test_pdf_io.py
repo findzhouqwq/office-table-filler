@@ -2,8 +2,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import closing
 
 from app.core import pdf_io, data_io
+from app.core.errors import CancelledError
 
 
 def _make_pdf(path: str) -> None:
@@ -45,6 +47,38 @@ class PdfIoTests(unittest.TestCase):
         for page in pages:
             self.assertTrue(os.path.isfile(page))
             self.assertGreater(os.path.getsize(page), 0)
+
+    def test_streamed_pages_release_previous_images_and_keep_original_names(self):
+        with closing(pdf_io.iter_image_inputs([self.pdf])) as pages:
+            first, original, label = next(pages)
+            self.assertTrue(os.path.isfile(first))
+            self.assertEqual(original, self.pdf)
+            self.assertEqual(label, "sample.pdf 第 1 页")
+            second, _, label = next(pages)
+            self.assertFalse(os.path.exists(first))
+            self.assertEqual(label, "sample.pdf 第 2 页")
+            self.assertTrue(os.path.isfile(second))
+        self.assertFalse(os.path.exists(os.path.dirname(second)))
+        self.assertTrue(os.path.exists(self.pdf))
+
+    def test_pdf_cancel_removes_page_and_releases_input(self):
+        stop = False
+        pages = pdf_io.iter_image_inputs([self.pdf], should_stop=lambda: stop)
+        page, _, _ = next(pages)
+        stop = True
+        with self.assertRaises(CancelledError):
+            next(pages)
+        self.assertFalse(os.path.exists(os.path.dirname(page)))
+        os.remove(self.pdf)
+
+    def test_single_pdf_preview_only_recognizes_the_first_page(self):
+        from app.core.filler import preview_image
+        from app.core.ocr import ManualOcrEngine
+
+        preview = preview_image(self.pdf, ManualOcrEngine([("ID", 15, 25, 30, 20)]))
+        self.assertEqual(preview["path"], self.pdf)
+        self.assertEqual(preview["label"], "sample.pdf 第 1 页")
+        self.assertEqual(preview["words"][0][0], "ID")
 
     def test_expand_image_inputs(self):
         pages, temp_dir = pdf_io.expand_image_inputs(
